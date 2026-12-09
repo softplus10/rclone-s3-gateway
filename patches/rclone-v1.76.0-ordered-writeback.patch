@@ -1,0 +1,353 @@
+diff --git a/backend/drive/drive.go b/backend/drive/drive.go
+index 2ae4688..e6fdf08 100644
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -44,6 +44,7 @@ import (
+ 	"github.com/rclone/rclone/lib/encoder"
+ 	"github.com/rclone/rclone/lib/env"
+ 	"github.com/rclone/rclone/lib/oauthutil"
++	"github.com/rclone/rclone/lib/orderedpublication"
+ 	"github.com/rclone/rclone/lib/pacer"
+ 	"github.com/rclone/rclone/lib/readers"
+ 	"golang.org/x/oauth2"
+@@ -853,6 +854,8 @@ type Options struct {
+ 
+ // Fs represents a remote drive server
+ type Fs struct {
++	orderedIDsMu     sync.Mutex
++	orderedIDs       []string
+ 	name             string             // name of this remote
+ 	root             string             // the path we are working on
+ 	opt              Options            // parsed options
+@@ -939,6 +942,18 @@ func (f *Fs) Features() *fs.Features {
+ 
+ // shouldRetry determines whether a given err rates being retried
+ func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
++	if err != nil && orderedpublication.IsRoot(ctx) {
++		var rejected *googleapi.Error
++		if errors.As(err, &rejected) && rejected.Code >= 400 && rejected.Code < 500 && rejected.Code != 408 && rejected.Code != 499 {
++			return false, orderedpublication.Rejected(err)
++		}
++		if holdErr := orderedpublication.Uncertain(ctx); holdErr != nil {
++			return false, holdErr
++		}
++		// Let the durable queue retry explicitly. A hidden retry could mask an
++		// earlier request which will commit late after a successful retry.
++		return false, err
++	}
+ 	if fserrors.ContextError(ctx, &err) {
+ 		return false, err
+ 	}
+@@ -1770,14 +1785,22 @@ func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut strin
+ 		}
+ 		return false
+ 	})
++	if err == nil && found {
++		pathIDOut, err = orderedpublication.Directory(ctx, pathID, leaf, pathIDOut, func() (string, error) { return f.ReserveOrderedID(ctx) })
++	}
+ 	return pathIDOut, found, err
+ }
+ 
+ // createDir makes a directory with pathID as parent and name leaf with optional metadata
+ func (f *Fs) createDir(ctx context.Context, pathID, leaf string, metadata fs.Metadata) (info *drive.File, err error) {
+-	leaf = f.opt.Enc.FromStandardName(leaf)
+ 	pathID = actualID(pathID)
++	id, err := orderedpublication.Directory(ctx, pathID, leaf, "", func() (string, error) { return f.ReserveOrderedID(ctx) })
++	if err != nil {
++		return nil, err
++	}
++	leaf = f.opt.Enc.FromStandardName(leaf)
+ 	createInfo := &drive.File{
++		Id:       id,
+ 		Name:     leaf,
+ 		MimeType: driveFolderType,
+ 		Parents:  []string{pathID},
+@@ -1796,6 +1819,16 @@ func (f *Fs) createDir(ctx context.Context, pathID, leaf string, metadata fs.Met
+ 			Context(ctx).Do()
+ 		return f.shouldRetry(ctx, err)
+ 	})
++	if err != nil && id != "" {
++		var conflict *googleapi.Error
++		if errors.As(err, &conflict) && conflict.Code == 409 {
++			// The first create can have succeeded before its response was lost.
++			info, err = f.getFile(ctx, id, googleapi.Field("id,name,mimeType,parents"))
++			if err == nil && (info.MimeType != driveFolderType || info.Name != leaf || (pathID != "root" && !slices.Contains(info.Parents, pathID))) {
++				err = errors.New("ordered folder ID does not match its journaled path")
++			}
++		}
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -2536,6 +2569,24 @@ func (f *Fs) createFileInfo(ctx context.Context, remote string, modTime time.Tim
+ //
+ // The new object may have been created if an error is returned
+ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
++	if id := orderedpublication.ID(ctx); id != "" {
++		info, err := f.getFile(ctx, id, partialFields)
++		if err == nil {
++			o, err := f.newObjectWithInfo(ctx, src.Remote(), info)
++			if err != nil {
++				return nil, err
++			}
++			if _, ok := o.(*Object); !ok {
++				return nil, errors.New("ordered uploads require an ordinary binary Drive file")
++			}
++			return o, o.Update(ctx, in, src, options...)
++		}
++		var missing *googleapi.Error
++		if errors.As(err, &missing) && missing.Code == 404 {
++			return f.PutUnchecked(ctx, in, src, options...)
++		}
++		return nil, err
++	}
+ 	existingObj, err := f.NewObject(ctx, src.Remote())
+ 	switch err {
+ 	case nil:
+@@ -2595,6 +2646,9 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo,
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if id := orderedpublication.ID(ctx); id != "" {
++		createInfo.Id = id
++	}
+ 
+ 	var info *drive.File
+ 	if size >= 0 && size < int64(f.opt.UploadCutoff) {
+@@ -2626,6 +2680,55 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo,
+ 	return f.newObjectWithInfo(ctx, remote, info)
+ }
+ 
++// ReserveOrderedID gives a queued create a stable provider identity across
++// response loss and process restart. Unassigned IDs can be discarded safely.
++func (f *Fs) ReserveOrderedID(ctx context.Context) (string, error) {
++	f.orderedIDsMu.Lock()
++	defer f.orderedIDsMu.Unlock()
++	if len(f.orderedIDs) == 0 {
++		var ids *drive.GeneratedIds
++		err := f.pacer.Call(func() (bool, error) {
++			var err error
++			ids, err = f.svc.Files.GenerateIds().Count(128).Space("drive").Type("files").Context(ctx).Do()
++			return f.shouldRetry(ctx, err)
++		})
++		if err != nil {
++			return "", err
++		}
++		if len(ids.Ids) == 0 {
++			return "", errors.New("Drive returned no preallocated IDs")
++		}
++		f.orderedIDs = ids.Ids
++	}
++	id := f.orderedIDs[0]
++	f.orderedIDs = f.orderedIDs[1:]
++	return id, nil
++}
++
++func (f *Fs) ReserveOrderedRootID(ctx context.Context, key string) (string, error) {
++	o, err := f.NewObject(ctx, key)
++	if errors.Is(err, fs.ErrorObjectNotFound) {
++		return f.ReserveOrderedID(ctx)
++	}
++	if err != nil {
++		return "", err
++	}
++	if _, ok := o.(*Object); !ok {
++		return "", errors.New("ordered root must be a binary Drive file")
++	}
++	return actualID(o.(fs.IDer).ID()), nil
++}
++
++func (f *Fs) ValidateOrderedWriteback() error {
++	if f.isTeamDrive {
++		return errors.New("ordered Drive writeback currently supports My Drive only")
++	}
++	if f.importMimeTypes != nil {
++		return errors.New("ordered Drive writeback requires byte-preserving uploads; disable import formats")
++	}
++	return nil
++}
++
+ // MergeDirs merges the contents of all the directories passed
+ // in into the first one and rmdirs the other directories.
+ func (f *Fs) MergeDirs(ctx context.Context, dirs []fs.Directory) error {
+diff --git a/backend/drive/ordered_writeback_test.go b/backend/drive/ordered_writeback_test.go
+new file mode 100644
+index 0000000..92d5a97
+--- /dev/null
++++ b/backend/drive/ordered_writeback_test.go
+@@ -0,0 +1,34 @@
++package drive
++
++import (
++	"context"
++	"testing"
++
++	"github.com/rclone/rclone/lib/orderedpublication"
++	"google.golang.org/api/googleapi"
++)
++
++func TestOrderedRootRetryCannotHideAnUncertainRequest(t *testing.T) {
++	f := &Fs{}
++	failure := &googleapi.Error{Code: 503, Message: "ambiguous provider failure"}
++	marked := false
++	ctx := orderedpublication.Root(context.Background(), func() error { marked = true; return nil })
++	retry, err := f.shouldRetry(ctx, failure)
++	if retry || err != failure || !marked {
++		t.Fatalf("root retry masked uncertainty: retry=%v err=%v marked=%v", retry, err, marked)
++	}
++	retry, err = f.shouldRetry(context.Background(), failure)
++	if !retry || err != failure {
++		t.Fatalf("ordinary Drive retry behavior changed: %v %v", retry, err)
++	}
++}
++
++func TestOrderedRootRejectedRequestCanRetryWithoutUncertainty(t *testing.T) {
++	f := &Fs{}
++	marked := false
++	ctx := orderedpublication.Root(context.Background(), func() error { marked = true; return nil })
++	retry, err := f.shouldRetry(ctx, &googleapi.Error{Code: 403, Message: "quota rejected"})
++	if retry || marked || !orderedpublication.IsRejected(err) {
++		t.Fatalf("definite rejection treated as ambiguous: %v %v %v", retry, marked, err)
++	}
++}
+diff --git a/cmd/serve/s3/multipart.go b/cmd/serve/s3/multipart.go
+index 02564c3..da590d1 100644
+--- a/cmd/serve/s3/multipart.go
++++ b/cmd/serve/s3/multipart.go
+@@ -928,6 +928,8 @@ func (b *s3Backend) CompleteMultipartUpload(ctx context.Context, bucketName, obj
+ 	// kept, because gofakes3 keeps its own record when the backend errors
+ 	// so that the client can retry the CompleteMultipartUpload: the
+ 	// committed close is idempotent, so the retry just renames again.
++	unlock := b.commitLocks.lock(fs.ConfigString(up.vfs.Fs()) + "\x00" + up.fp)
++	defer unlock()
+ 	if up.streamFp != up.fp {
+ 		if err := b.commitObject(ctx, up.vfs, up.streamFp, up.fp); err != nil {
+ 			return "", "", err
+diff --git a/cmd/serve/s3/s3.go b/cmd/serve/s3/s3.go
+index 4a131be..9617aa2 100644
+--- a/cmd/serve/s3/s3.go
++++ b/cmd/serve/s3/s3.go
+@@ -22,6 +22,18 @@ import (
+ 
+ // OptionsInfo describes the Options in use
+ var OptionsInfo = fs.Options{{
++	Name:    "ordered_writeback_dir",
++	Default: "",
++	Help:    "Private persistent queue directory for ordered root checkpoints (requires VFS cache off)",
++}, {
++	Name:    "ordered_root",
++	Default: []string{},
++	Help:    "Ordered volume root path, including bucket and prefix, ending in /namespace/root (repeatable)",
++}, {
++	Name:    "ordered_writeback_interval",
++	Default: fs.Duration(time.Minute),
++	Help:    "Maximum scheduling interval before freezing the next root checkpoint",
++}, {
+ 	Name:    "force_path_style",
+ 	Default: true,
+ 	Help:    "If true use path style access if false use virtual hosted style",
+@@ -71,6 +83,9 @@ var OptionsInfo = fs.Options{{
+ 
+ // Options contains options for the s3 Server
+ type Options struct {
++	OrderedWritebackDir      string      `config:"ordered_writeback_dir"`
++	OrderedRoot              []string    `config:"ordered_root"`
++	OrderedWritebackInterval fs.Duration `config:"ordered_writeback_interval"`
+ 	//TODO add more options
+ 	ForcePathStyle                bool          `config:"force_path_style"`
+ 	EtagHash                      string        `config:"etag_hash"`
+diff --git a/cmd/serve/s3/server.go b/cmd/serve/s3/server.go
+index 2204681..6ab8c08 100644
+--- a/cmd/serve/s3/server.go
++++ b/cmd/serve/s3/server.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/rclone/gofakes3"
+ 	"github.com/rclone/gofakes3/signature"
+ 	"github.com/rclone/rclone/cmd/serve/proxy"
++	"github.com/rclone/rclone/cmd/serve/s3/ordered"
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/hash"
+ 	httplib "github.com/rclone/rclone/lib/http"
+@@ -30,6 +31,7 @@ const (
+ 
+ // Server is a s3.FileSystem interface
+ type Server struct {
++	ordered      *ordered.Fs
+ 	server       *httplib.Server
+ 	opt          Options
+ 	f            fs.Fs
+@@ -43,7 +45,21 @@ type Server struct {
+ 
+ // Make a new S3 Server to serve the remote
+ func newServer(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Options, proxyOpt *proxy.Options) (s *Server, err error) {
++	var queue *ordered.Fs
++	if opt.OrderedWritebackDir != "" {
++		if f == nil || proxyOpt.AuthProxy != "" || vfsOpt.CacheMode != vfscommon.CacheModeOff {
++			return nil, errors.New("ordered writeback requires one static backend and --vfs-cache-mode off")
++		}
++		queue, err = ordered.Open(ctx, f, opt.OrderedWritebackDir, opt.OrderedRoot, time.Duration(opt.OrderedWritebackInterval))
++		if err != nil {
++			return nil, err
++		}
++		f = queue
++	} else if len(opt.OrderedRoot) != 0 {
++		return nil, errors.New("--ordered-root requires --ordered-writeback-dir")
++	}
+ 	w := &Server{
++		ordered:      queue,
+ 		f:            f,
+ 		ctx:          ctx,
+ 		opt:          *opt,
+@@ -52,6 +68,9 @@ func newServer(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Opt
+ 	}
+ 	defer func() {
+ 		if err != nil {
++			if queue != nil {
++				_ = queue.Close()
++			}
+ 			if w.backend != nil {
+ 				w.backend.stopReaper()
+ 			}
+@@ -218,6 +237,9 @@ func (w *Server) Bind(router chi.Router) {
+ 
+ // Serve serves the s3 server until the server is shutdown
+ func (w *Server) Serve() error {
++	if w.ordered != nil {
++		defer w.ordered.Close()
++	}
+ 	w.server.Serve()
+ 	fs.Logf(w.f, "Starting s3 server on %s", w.server.URLs())
+ 	w.server.Wait()
+@@ -236,6 +258,11 @@ func (w *Server) Shutdown() error {
+ 	// Uploads in progress hold their VFS so must go first
+ 	w.backend.forgetAllUploads()
+ 	w.provider.Shutdown()
++	if w.ordered != nil {
++		if closeErr := w.ordered.Close(); err == nil {
++			err = closeErr
++		}
++	}
+ 	return err
+ }
+ 
+diff --git a/vfs/file.go b/vfs/file.go
+index 3cdce19..77a58e0 100644
+--- a/vfs/file.go
++++ b/vfs/file.go
+@@ -258,8 +258,14 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
+ 			}
+ 
+ 			// do the move of the remote object
+-			dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
+-			newObject, err = operations.Move(ctx, d.Fs(), dstOverwritten, newPath, o)
++			if atomic, ok := d.Fs().(interface {
++				AtomicReplace(context.Context, fs.Object, string) (fs.Object, error)
++			}); ok {
++				newObject, err = atomic.AtomicReplace(ctx, o, newPath)
++			} else {
++				dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
++				newObject, err = operations.Move(ctx, d.Fs(), dstOverwritten, newPath, o)
++			}
+ 			if err != nil {
+ 				fs.Errorf(f.Path(), "File.Rename error: %v", err)
+ 				return err
