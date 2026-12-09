@@ -35,10 +35,19 @@ func versionSequence(key, prefix string) (uint64, error) {
 	return seq, nil
 }
 
+func retentionRetryDelay(failures uint32) time.Duration {
+	if failures == 0 {
+		return time.Minute
+	}
+	return min(time.Minute<<min(failures-1, 6), time.Hour)
+}
+
 // Called only by the volume's publication worker, between advance attempts. Thus
 // no head/receipt upload overlaps planning or deleting. Foreground S3 acceptance
 // continues, without a journal transaction spanning backend I/O.
 func (f *Fs) retain(root string, now time.Time) (err error) {
+	started := time.Now()
+	planning := false
 	defer func() {
 		if err != nil {
 			_ = f.db.Update(func(tx *bolt.Tx) error {
@@ -47,6 +56,14 @@ func (f *Fs) retain(root string, now time.Time) (err error) {
 					return e
 				}
 				v.RetentionError = err.Error()
+				if planning && f.ctx.Err() == nil {
+					if v.RetentionFailures < 7 {
+						v.RetentionFailures++
+					}
+					// Large scans can outlast the publication interval. Start
+					// the delay when they fail, not when they began.
+					v.RetentionRetryAt = now.Add(time.Since(started)).Add(retentionRetryDelay(v.RetentionFailures))
+				}
 				return set(tx.Bucket(volumes), []byte(root), v)
 			})
 		}
@@ -59,10 +76,15 @@ func (f *Fs) retain(root string, now time.Time) (err error) {
 	if err != nil {
 		return err
 	}
-	if len(pending) == 0 && !now.Before(v.RetentionNext) {
+	if len(pending) == 0 {
+		if now.Before(v.RetentionNext) || now.Before(v.RetentionRetryAt) {
+			return nil // Keep the last error visible while a retry is deferred.
+		}
+		planning = true
 		if err = f.planRetention(v, now); err != nil {
 			return err
 		}
+		planning = false
 		pending, err = f.retentionBatch(root)
 		if err != nil {
 			return err
@@ -223,6 +245,8 @@ func (f *Fs) planRetention(v volume, now time.Time) error {
 		current.RetentionChecked = now.UTC()
 		current.RetentionNext = now.Add(24 * time.Hour).UTC()
 		current.RetentionError = ""
+		current.RetentionRetryAt = time.Time{}
+		current.RetentionFailures = 0
 		return set(tx.Bucket(volumes), []byte(v.Root), current)
 	})
 }

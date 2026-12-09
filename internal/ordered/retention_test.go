@@ -324,3 +324,176 @@ func TestAutomaticRetentionProgressesWhileCheckpointUploadFails(t *testing.T) {
 	assertMissing(t, r, old.Root.Object)
 	r.safe(t)
 }
+
+type retentionListProbe struct {
+	*faultFs
+	lists      atomic.Int64
+	beforeList func(context.Context, string) error
+}
+
+func (r *retentionListProbe) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	r.lists.Add(1)
+	if r.beforeList != nil {
+		if e := r.beforeList(ctx, dir); e != nil {
+			return nil, e
+		}
+	}
+	return r.faultFs.List(ctx, dir)
+}
+
+func TestRetentionPlanBackoffSurvivesRestartAndAllowsPublication(t *testing.T) {
+	r := &retentionListProbe{faultFs: newRemote(t)}
+	seed(t, r.faultFs)
+	dir := t.TempDir()
+	f := openTest(t, r, dir)
+	now := time.Now()
+	old, _ := publishAt(t, f, 1, now.AddDate(0, -7, 0), "")
+	publishAt(t, f, 2, now, "")
+	v, _ := f.state(testRoot)
+	bad := internalBase(testRoot) + "/" + v.Stream + "/versions/root/malformed-name"
+	rawPut(t, r, bad, []byte("unexpected metadata"))
+	if e := f.retain(testRoot, now); e == nil {
+		t.Fatal("malformed version did not fail cleanup planning")
+	}
+	state, _ := f.state(testRoot)
+	if state.RetentionFailures != 1 || state.RetentionRetryAt.Before(now.Add(time.Minute)) {
+		t.Fatal("failed plan did not set a delayed retry")
+	}
+	calls := r.lists.Load()
+	for n := 0; n < 5; n++ {
+		if e := f.retain(testRoot, state.RetentionRetryAt.Add(-time.Nanosecond)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if r.lists.Load() != calls {
+		t.Fatal("backoff still listed the backend")
+	}
+	if e := f.Close(); e != nil {
+		t.Fatal(e)
+	}
+	f = openTest(t, r, dir)
+	s, _ := f.Status()
+	if s.Volumes[0].RetentionError == "" || !s.Volumes[0].RetentionRetryAt.Equal(state.RetentionRetryAt) || s.Volumes[0].RetentionFailures != 1 {
+		t.Fatal("restart lost backoff/error visibility")
+	}
+	pack := testPrefix + "packs/while-retention-is-deferred"
+	accept(t, f, pack, []byte("new data"))
+	accept(t, f, testRoot, tree(3, pack))
+	remove(t, f, testPrefix+"packs/old")
+	if e := f.advance(testRoot); e != nil {
+		t.Fatal(e)
+	}
+	assertMissing(t, r, testPrefix+"packs/old")
+	if version(t, r, testRoot) != 3 {
+		t.Fatal("retention backoff blocked publication")
+	}
+	badObject, e := r.NewObject(f.ctx, bad)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = badObject.Remove(f.ctx); e != nil {
+		t.Fatal(e)
+	}
+	calls = r.lists.Load()
+	if e = f.retain(testRoot, state.RetentionRetryAt.Add(-time.Nanosecond)); e != nil {
+		t.Fatal(e)
+	}
+	if r.lists.Load() != calls {
+		t.Fatal("restart bypassed the retry deadline")
+	}
+	if e = f.retain(testRoot, state.RetentionRetryAt); e != nil {
+		t.Fatal(e)
+	}
+	assertMissing(t, r, old.Root.Object)
+	s, _ = f.Status()
+	if s.PendingRetentionDeletes != 0 || s.Volumes[0].RetentionFailures != 0 || !s.Volumes[0].RetentionRetryAt.IsZero() || s.Volumes[0].RetentionError != "" {
+		t.Fatal("successful plan did not clear backoff", s)
+	}
+	r.safe(t)
+}
+
+func TestRetentionPlanFailuresExponentiallyBackOffToOneHour(t *testing.T) {
+	r := &retentionListProbe{faultFs: newRemote(t)}
+	seed(t, r.faultFs)
+	f := openTest(t, r, t.TempDir())
+	now := time.Now()
+	publishAt(t, f, 1, now, "")
+	v, _ := f.state(testRoot)
+	rawPut(t, r, internalBase(testRoot)+"/"+v.Stream+"/versions/root/bad-name", []byte("unexpected"))
+	for i, delay := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 32 * time.Minute, time.Hour, time.Hour} {
+		started := time.Now()
+		if e := f.retain(testRoot, now); e == nil {
+			t.Fatal("failed plan unexpectedly succeeded")
+		}
+		v, _ = f.state(testRoot)
+		if got := v.RetentionRetryAt.Sub(now); got < delay || got > delay+time.Since(started)+time.Second {
+			t.Fatalf("failure %d: retry delay=%v, want %v plus elapsed scan time", i+1, got, delay)
+		}
+		calls := r.lists.Load()
+		if e := f.retain(testRoot, v.RetentionRetryAt.Add(-time.Nanosecond)); e != nil {
+			t.Fatal(e)
+		}
+		if r.lists.Load() != calls {
+			t.Fatal("retry deadline did not suppress LIST")
+		}
+		now = v.RetentionRetryAt
+	}
+	r.safe(t)
+}
+
+func TestRetentionRetryStartsAfterSlowScanAndAllowsForegroundAcceptance(t *testing.T) {
+	r := &retentionListProbe{faultFs: newRemote(t)}
+	seed(t, r.faultFs)
+	f := openTest(t, r, t.TempDir())
+	now := time.Now()
+	publishAt(t, f, 1, now, "")
+	entered, release := make(chan struct{}), make(chan struct{})
+	r.beforeList = func(ctx context.Context, dir string) error {
+		if strings.HasSuffix(dir, "/versions/root") {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return errors.New("slow retention LIST failed")
+		}
+		return nil
+	}
+	now = time.Now()
+	done := make(chan error, 1)
+	go func() { done <- f.retain(testRoot, now) }()
+	<-entered
+	accepted := make(chan error, 1)
+	go func() { _, e := tryAccept(f, testRoot, tree(2)); accepted <- e }()
+	select {
+	case e := <-accepted:
+		if e != nil {
+			close(release)
+			t.Fatal(e)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("retention LIST held the foreground journal lock")
+	}
+	time.Sleep(150 * time.Millisecond)
+	close(release)
+	if e := <-done; e == nil {
+		t.Fatal("slow plan unexpectedly succeeded")
+	}
+	v, _ := f.state(testRoot)
+	if v.RetentionRetryAt.Sub(now) < time.Minute+150*time.Millisecond {
+		t.Fatal("backoff started at scan start instead of failure completion")
+	}
+	if v.Latest <= v.Committed {
+		t.Fatal("failure handling lost the concurrent foreground head")
+	}
+	r.beforeList = nil
+	if e := f.advance(testRoot); e != nil {
+		t.Fatal(e)
+	}
+	if version(t, r, testRoot) != 2 {
+		t.Fatal("foreground head did not publish after failed scan")
+	}
+	r.safe(t)
+}

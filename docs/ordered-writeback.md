@@ -73,9 +73,11 @@ it as unreferenced application data.
 4. Upload the immutable completion receipt **last**. Only then persist the
    committed sequence locally. Replaying after an unknown result writes identical
    bytes to the same physical key/provider ID; no later checkpoint is overwritten.
-5. Send physical DELETEs only when the committed sequence reaches the root/header
-   cut captured at DELETE acceptance. Local tombstones hide the object immediately
-   and survive restart. Dependencies of a pending checkpoint are uploaded even if
+5. Send physical DELETEs only when the committed sequence covers both the
+   root/header cut at DELETE acceptance and that object's own PUT sequence.
+   A PUT accepted after the last head therefore cannot upload after its DELETE
+   was already forgotten. Without another head checkpoint, both jobs stay queued.
+   Local tombstones hide the object immediately and survive restart. Dependencies of a pending checkpoint are uploaded even if
    they were subsequently deleted locally.
 
 An old root/header version or old receipt completing late has a lower sequence
@@ -133,6 +135,14 @@ Cleanup can still advance if a new checkpoint upload fails because a folder is
 full. Frozen/new heads have sequences at or above the protected bounds. An
 unknown newer completion prevents a new cleanup plan until publication is
 reconciled; already journaled deletion jobs remain safe to drain.
+
+Failed retention plans have an independent persisted retry deadline: one minute
+after the first failed scan, doubling to a one-hour maximum. The delay starts
+when the failed attempt finishes, even if listing took longer than the publication
+interval. During backoff, no retention scan is made and the last error remains
+visible. Restart preserves the deadline; a successful plan resets the backoff.
+Normal checkpoint publication and ordinary filesystem DELETEs continue. Already
+planned metadata DELETE jobs retain their existing per-pass retry behavior.
 An old request reappearing after cleanup is harmless to greatest-sequence
 selection and can be reconsidered by a later pass.
 
@@ -207,7 +217,8 @@ head/tombstone/provider metadata grows with historical keys.
 
 With authenticated RC enabled, `ordered/status` reports per-volume `latest`,
 `committed`, `active`, `barrier`, and `phase`, plus pending PUT/DELETE counts.
-`retentionChecked`, `retentionError`, and queue-wide `pendingRetentionDeletes`
+`retentionChecked`, `retentionError`, `retentionRetryAt`, `retentionFailures`,
+and queue-wide `pendingRetentionDeletes`
 expose cleanup progress/failure separately from normal filesystem GC DELETEs.
 `committed >= latest` means the accepted head cut was published. Unpublished data
 without a subsequent head change can remain pending. Shutdown preserves work;

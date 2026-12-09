@@ -39,7 +39,7 @@ type record struct {
 	Size                      int64
 	Time                      time.Time
 	Root, Temp, Deleted, Done bool
-	Requires                  uint64 // a DELETE cannot precede this locally accepted root
+	Requires                  uint64 // a checkpoint must cover both the accepted head and this key's PUT
 }
 
 type volume struct {
@@ -55,6 +55,8 @@ type volume struct {
 	RetentionNext            time.Time
 	RetentionChecked         time.Time
 	RetentionError           string
+	RetentionRetryAt         time.Time
+	RetentionFailures        uint32
 }
 
 type identity struct {

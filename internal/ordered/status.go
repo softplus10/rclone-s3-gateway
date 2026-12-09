@@ -40,14 +40,16 @@ type Status struct {
 	PendingRetentionDeletes int            `json:"pendingRetentionDeletes"`
 }
 type VolumeStatus struct {
-	Root             string    `json:"root"`
-	Latest           uint64    `json:"latest"`
-	Committed        uint64    `json:"committed"`
-	Active           uint64    `json:"active"`
-	Barrier          uint64    `json:"barrier"`
-	Phase            string    `json:"phase"`
-	RetentionChecked time.Time `json:"retentionChecked"`
-	RetentionError   string    `json:"retentionError,omitempty"`
+	Root              string    `json:"root"`
+	Latest            uint64    `json:"latest"`
+	Committed         uint64    `json:"committed"`
+	Active            uint64    `json:"active"`
+	Barrier           uint64    `json:"barrier"`
+	Phase             string    `json:"phase"`
+	RetentionChecked  time.Time `json:"retentionChecked"`
+	RetentionError    string    `json:"retentionError,omitempty"`
+	RetentionRetryAt  time.Time `json:"retentionRetryAt"`
+	RetentionFailures uint32    `json:"retentionFailures"`
 }
 
 func (f *Fs) Status() (out Status, err error) {
@@ -57,7 +59,7 @@ func (f *Fs) Status() (out Status, err error) {
 			if e := json.Unmarshal(p, &v); e != nil {
 				return e
 			}
-			out.Volumes = append(out.Volumes, VolumeStatus{Root: v.Root, Latest: v.Latest, Committed: v.Committed, Active: v.Active, Barrier: v.Barrier, Phase: v.Phase, RetentionChecked: v.RetentionChecked, RetentionError: v.RetentionError})
+			out.Volumes = append(out.Volumes, VolumeStatus{Root: v.Root, Latest: v.Latest, Committed: v.Committed, Active: v.Active, Barrier: v.Barrier, Phase: v.Phase, RetentionChecked: v.RetentionChecked, RetentionError: v.RetentionError, RetentionRetryAt: v.RetentionRetryAt, RetentionFailures: v.RetentionFailures})
 			return nil
 		}); e != nil {
 			return e

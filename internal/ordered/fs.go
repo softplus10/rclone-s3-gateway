@@ -538,7 +538,10 @@ func (o *object) Remove(ctx context.Context) error {
 		if ok && old.Seq != o.r.Seq {
 			return errors.New("object changed before DELETE")
 		}
-		r := record{Key: o.r.Key, Volume: root, Deleted: true, Requires: v.Latest, Time: time.Now()}
+		// A PUT accepted after the latest head is still queued. Do not finish
+		// its DELETE until a checkpoint has uploaded that PUT too, or it could
+		// reappear remotely after the delete job has already been forgotten.
+		r := record{Key: o.r.Key, Volume: root, Deleted: true, Requires: max(v.Latest, old.Seq), Time: time.Now()}
 		r.Seq, e = tx.Bucket(jobs).NextSequence()
 		if e != nil {
 			return e

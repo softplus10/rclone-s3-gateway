@@ -305,6 +305,27 @@ def local_checks(p):
     root_versions = p.backend / 'probe' / PREFIX / '.rclone-ordered' / first_checkpoint['stream'] / 'versions' / 'root'
     assert p.raw('probe/' + ROOT) is None and p.raw('probe/' + PREFIX + 'header') is None
     try:
+        # A PUT accepted after the last head must not outlive its DELETE.
+        # Let several publication passes run, then kill before any new head.
+        unreferenced = PREFIX + 'packs/deleted-before-next-root'
+        p.put(unreferenced, b'prepared but never referenced')
+        assert p.request('DELETE', unreferenced)[0] == 204
+        assert p.request('GET', unreferenced)[0] == 404
+        time.sleep(.6)
+        status = p.status()
+        assert status['pendingPuts'] == 1 and status['pendingDeletes'] == 1, status
+        assert p.direct(unreferenced) is None
+        p.stop(kill=True)
+        p.start()
+        time.sleep(.4)
+        status = p.status()
+        assert status['pendingPuts'] == 1 and status['pendingDeletes'] == 1, status
+        p.put(ROOT, root0, root0)
+        wait(p.settled, 'post-head PUT/DELETE checkpoint')
+        wait(lambda: p.status()['pendingDeletes'] == 0, 'post-head PUT/DELETE recovery')
+        assert p.direct(unreferenced) is None and p.request('GET', unreferenced)[0] == 404
+        assert p.verify()
+
         packs.chmod(0o500)
         files1, root1 = graph(1, 262144)
         publish(p, files1, root1, root0)
@@ -402,7 +423,8 @@ def local_checks(p):
         assert p.direct(ROOT) == root2 and p.verify()
         p.stop()
         p.export_heads(root2, winning_header)
-        return {'data_failure_and_sigkill_recovery': True, 'deferred_delete_and_tombstone': True,
+        return {'post_head_put_delete_sigkill_recovery': True,
+                'data_failure_and_sigkill_recovery': True, 'deferred_delete_and_tombstone': True,
                 'cas_clients': 8, 'cas_winners': 1, 'cas_conflicts': 7,
                 'multipart_pack_and_root_cas': True, 'header_cas_and_pair_export': True,
                 'late_old_completion_ignored': True,

@@ -37,6 +37,7 @@ Recorded results: [extraction validation](docs/validation-2026-12-09.md) and
 [historical v1 validation](docs/ordered-validation-2026-12-09.md).
 Current results: [immutable checkpoint validation](docs/validation/immutable-checkpoints-2026-12-09.md)
 and [six-month retention validation](docs/validation/checkpoint-retention-2026-12-09.md).
+Further regressions: [DELETE ordering and retention retry backoff](docs/validation/delete-order-and-retention-backoff-2026-12-09.md).
 
 ## Ordered replication
 
