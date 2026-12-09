@@ -44,6 +44,11 @@ func (f *Fs) run(root string) {
 		} else {
 			due = time.Now().Add(f.delay)
 		}
+		// Reclaim expired metadata even if a new upload failed (for example,
+		// because a backend folder is full). The frozen pair is still protected.
+		if err := f.retain(root, time.Now()); err != nil && f.ctx.Err() == nil {
+			fs.Errorf(f, "ordered six-month retention %s deferred: %v", root, err)
+		}
 	}
 }
 

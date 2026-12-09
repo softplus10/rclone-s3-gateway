@@ -30,6 +30,7 @@ var settings = []byte("settings")
 var scans = []byte("scans")
 var providerDirs = []byte("provider-directories")
 var providerObjects = []byte("provider-objects")
+var retentionJobs = []byte("retention-jobs")
 
 type record struct {
 	RemoteID                  string
@@ -51,6 +52,9 @@ type volume struct {
 	Phase                    string
 	FrozenRoot, FrozenHeader record
 	FrozenAt                 time.Time
+	RetentionNext            time.Time
+	RetentionChecked         time.Time
+	RetentionError           string
 }
 
 type identity struct {
@@ -124,7 +128,7 @@ func openJournal(remote fs.Fs, dir string, roots []string) (*bolt.DB, error) {
 	digest := sha256.Sum256([]byte(remote.Name() + "\x00" + remote.Root()))
 	want := identity{2, hex.EncodeToString(digest[:]), roots}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, n := range [][]byte{heads, jobs, volumes, dirs, settings, scans, providerDirs, providerObjects} {
+		for _, n := range [][]byte{heads, jobs, volumes, dirs, settings, scans, providerDirs, providerObjects, retentionJobs} {
 			if _, e := tx.CreateBucketIfNotExists(n); e != nil {
 				return e
 			}

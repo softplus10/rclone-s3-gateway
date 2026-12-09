@@ -220,6 +220,11 @@ func LatestCheckpoint(ctx context.Context, remote fs.Fs, root string) (Checkpoin
 	if selected == nil {
 		return none, ErrNoCheckpoint
 	}
+	return decodeCheckpoint(ctx, selected, root, stream, greatest)
+}
+
+func decodeCheckpoint(ctx context.Context, selected fs.Object, root, stream string, greatest uint64) (Checkpoint, error) {
+	var none Checkpoint
 	body, e := readBounded(ctx, selected, 32*1024)
 	if e != nil {
 		return none, e

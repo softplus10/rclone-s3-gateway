@@ -97,12 +97,53 @@ fail checksum verification. A malformed greatest receipt fails closed: **never
 fall back to an older receipt**, because its data may already have been reclaimed.
 Multiple streams or duplicate greatest receipt names are rejected.
 
-Receipts are publication records, not retained user snapshots. Root/header
-versions and receipts currently remain on the backend; no metadata compactor is
-included. Old receipts need not retain their referenced filesystem data. The
-latest receipt must remain available. This adds backend metadata storage and
-makes inspection proportional to receipt count; it does not add LIST scans to
-each foreground operation or publication.
+Receipts are publication records, not retained user snapshots. Old receipts need
+not retain their referenced filesystem data. Inspection is proportional to the
+retained receipt count; foreground S3 operations do not list backup history.
+
+### Automatic six-month metadata retention
+
+Ordered mode automatically plans cleanup once every 24 hours, first checking
+after startup/publication. The cutoff is six **calendar months** before the
+gateway's current UTC time, with month-end clamping. It uses the immutable
+receipt's gateway-recorded checkpoint modification time, not the client's
+root/header timestamp.
+Accurate gateway time is required. This is backup-metadata housekeeping; it does
+**not** promise six months of recoverable filesystem snapshots or retain data
+that filesystem GC has reclaimed.
+
+The greatest completed receipt and its paired heads are always retained, even
+when a volume has been idle for years. Cleanup keeps the contiguous sequence
+interval beginning at the oldest receipt still within the window (unknown or
+future dates also stay). Root/header versions cannot go backwards in sequence,
+so the first retained pair supplies conservative lower bounds: only versions
+below those bounds can be deleted. A reused, older header or root stays as long
+as any retained receipt can refer to it. This avoids fetching every retained
+receipt body merely to find shared head references.
+
+The same per-volume publication worker plans cleanup between upload attempts;
+foreground S3 acceptance continues. Planning verifies the journal's greatest
+completed pair and checksum, then journals a deletion plan. Expired receipt
+DELETEs precede their old version DELETEs. Each pass attempts at most 128
+metadata deletions; failures preserve jobs for retry, including after restart.
+Drive permanently deletes only the expired internal metadata selected by this
+plan, avoiding ongoing trash accumulation. Ordinary S3/GC deletes retain their
+configured Drive trash behavior; cleanup never empties the account's trash.
+Cleanup can still advance if a new checkpoint upload fails because a folder is
+full. Frozen/new heads have sequences at or above the protected bounds. An
+unknown newer completion prevents a new cleanup plan until publication is
+reconciled; already journaled deletion jobs remain safe to drain.
+An old request reappearing after cleanup is harmless to greatest-sequence
+selection and can be reconsidered by a later pass.
+
+The daily scan lists the stream's three metadata directories, outside any journal
+transaction. It does not scan filesystem packs/pages. Large backlogs can take
+multiple publication passes to drain. With one checkpoint per 60 seconds, six
+months contains at most about 265,000 receipts and changed root versions, below
+My Drive's [500,000 direct-item limit](https://developers.google.com/workspace/drive/api/guides/folder#folder-item_limit).
+Shorter publication intervals can still reach the item limit within six months;
+this policy is not physical directory sharding. Local queue metadata for ordinary
+filesystem keys/tombstones remains separately unbounded.
 
 Recovery assumes complete backend listing and normal read-after-publication
 visibility. A live external reader has no filesystem reader lease and can race a
@@ -166,6 +207,8 @@ head/tombstone/provider metadata grows with historical keys.
 
 With authenticated RC enabled, `ordered/status` reports per-volume `latest`,
 `committed`, `active`, `barrier`, and `phase`, plus pending PUT/DELETE counts.
+`retentionChecked`, `retentionError`, and queue-wide `pendingRetentionDeletes`
+expose cleanup progress/failure separately from normal filesystem GC DELETEs.
 `committed >= latest` means the accepted head cut was published. Unpublished data
 without a subsequent head change can remain pending. Shutdown preserves work;
 it does not promise a remote drain. Keep the journal and its blobs together.

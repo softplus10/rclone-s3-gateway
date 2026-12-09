@@ -35,7 +35,8 @@ than the idle writeback timer. The JSON report remains in the work directory;
 the checker removes its backend/cache after success. Diagnostic logs stay local.
 Recorded results: [extraction validation](docs/validation-2026-12-09.md) and
 [historical v1 validation](docs/ordered-validation-2026-12-09.md).
-Current results: [immutable checkpoint validation](docs/validation/immutable-checkpoints-2026-12-09.md).
+Current results: [immutable checkpoint validation](docs/validation/immutable-checkpoints-2026-12-09.md)
+and [six-month retention validation](docs/validation/checkpoint-retention-2026-12-09.md).
 
 ## Ordered replication
 
@@ -45,7 +46,10 @@ a root/header pair, uploads immutable versions and a completion receipt, and del
 physical GC DELETEs until the required checkpoint is committed remotely. It uses its own queue with
 `--vfs-cache-mode off`; the VFS configuration below does not order objects.
 Unknown outcomes retry the same immutable targets; the greatest completed
-sequence remains authoritative, so late old uploads cannot roll it back. Read the supported contracts and recovery procedure before enabling it.
+sequence remains authoritative, so late old uploads cannot roll it back. Automatic
+cleanup retains six calendar months of checkpoint metadata and always protects
+the newest pair and reused heads. Read the supported contracts and recovery
+procedure before enabling it.
 
 ## Existing VFS mode
 

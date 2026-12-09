@@ -1,5 +1,5 @@
-// Package orderedpublication carries a root publication's uncertainty hook into
-// backend retry loops. Ordinary rclone operations have no hook and are unchanged.
+// Package orderedpublication carries ordered upload identities and narrowly
+// scoped cleanup hooks into backends. Ordinary rclone operations are unchanged.
 package orderedpublication
 
 import (
@@ -9,6 +9,17 @@ import (
 
 type key struct{}
 type idKey struct{}
+type cleanupKey struct{}
+
+// MetadataCleanup requests permanent removal of expired internal checkpoint
+// files, not ordinary filesystem objects. The backend must check the path too.
+func MetadataCleanup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, cleanupKey{}, true)
+}
+func IsMetadataCleanup(ctx context.Context) bool {
+	value, _ := ctx.Value(cleanupKey{}).(bool)
+	return value
+}
 
 func CreateID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, idKey{}, id)

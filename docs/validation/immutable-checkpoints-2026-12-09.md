@@ -98,7 +98,9 @@ are publication history, not user snapshots, and can refer to reclaimed data;
 selection fails closed on a malformed greatest receipt rather than falling back.
 A missing journal cannot adopt an old stream. Restore to a fresh backend instead.
 
-Head versions/receipts and journal metadata currently have no compactor. Uploaded
+At the measured revision (`b87a3ff`), head versions/receipts and journal metadata
+had no compactor. A subsequent change adds automatic six-month checkpoint
+metadata retention; see the current operating contract. Uploaded
 data is evicted locally and later read through Drive; no full read cache is added.
 Older header versions retain their keyslots. The legacy VFS mode remains opt-in
 separate from ordered mode. See [operating contract](../ordered-writeback.md).

@@ -1,5 +1,5 @@
 diff --git a/backend/drive/drive.go b/backend/drive/drive.go
-index 2ae4688..57846b8 100644
+index 2ae4688..a8daffd 100644
 --- a/backend/drive/drive.go
 +++ b/backend/drive/drive.go
 @@ -44,6 +44,7 @@ import (
@@ -178,16 +178,34 @@ index 2ae4688..57846b8 100644
  // MergeDirs merges the contents of all the directories passed
  // in into the first one and rmdirs the other directories.
  func (f *Fs) MergeDirs(ctx context.Context, dirs []fs.Directory) error {
+@@ -4638,7 +4742,15 @@ func (o *baseObject) Remove(ctx context.Context) error {
+ 	if len(o.parents) > 1 {
+ 		return errors.New("can't delete safely - has multiple parents")
+ 	}
+-	return o.fs.delete(ctx, shortcutID(o.id), o.fs.opt.UseTrash)
++	useTrash := o.fs.opt.UseTrash
++	if orderedpublication.IsMetadataCleanup(ctx) {
++		parts := strings.Split(o.remote, "/.rclone-ordered/")
++		if len(parts) != 2 || parts[0] == "" || strings.Contains(o.remote, "/../") {
++			return errors.New("permanent ordered cleanup is restricted to internal checkpoint metadata")
++		}
++		useTrash = false
++	}
++	return o.fs.delete(ctx, shortcutID(o.id), useTrash)
+ }
+ 
+ // MimeType of an Object if known, "" otherwise
 diff --git a/backend/drive/ordered_writeback_test.go b/backend/drive/ordered_writeback_test.go
 new file mode 100644
-index 0000000..92d5a97
+index 0000000..246f397
 --- /dev/null
 +++ b/backend/drive/ordered_writeback_test.go
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,74 @@
 +package drive
 +
 +import (
 +	"context"
++	"net/http"
 +	"testing"
 +
 +	"github.com/rclone/rclone/lib/orderedpublication"
@@ -216,6 +234,45 @@ index 0000000..92d5a97
 +	retry, err := f.shouldRetry(ctx, &googleapi.Error{Code: 403, Message: "quota rejected"})
 +	if retry || marked || !orderedpublication.IsRejected(err) {
 +		t.Fatalf("definite rejection treated as ambiguous: %v %v %v", retry, marked, err)
++	}
++}
++
++func TestOrderedRootRetentionPermanentlyDeletesOnlyInternalMetadata(t *testing.T) {
++	methods := make(chan string, 8)
++	f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		methods <- r.Method
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte("{}"))
++	}))
++	f.opt.UseTrash = true
++	ordinary := context.Background()
++	cleanup := orderedpublication.MetadataCleanup(ordinary)
++	for _, c := range []struct {
++		key  string
++		ctx  context.Context
++		want string
++	}{
++		{"bucket/volume/packs/data", ordinary, "PATCH"},
++		{"bucket/volume/.rclone-ordered/stream/commits/old.json", ordinary, "PATCH"},
++		{"bucket/volume/.rclone-ordered/stream/commits/old.json", cleanup, "DELETE"},
++		{"bucket/volume/namespace/root", cleanup, ""},
++		{"bucket/volume/packs/data", cleanup, ""},
++		{"bucket/volume/header", cleanup, ""},
++		{"bucket/volume/.rclone-ordered/../header", cleanup, ""},
++	} {
++		o := &baseObject{fs: f, id: "fixture", remote: c.key}
++		err := o.Remove(c.ctx)
++		method := ""
++		select {
++		case method = <-methods:
++		default:
++		}
++		if (c.want == "") != (err != nil) || method != c.want {
++			t.Fatalf("%s: method=%q err=%v, want %q", c.key, method, err, c.want)
++		}
++	}
++	if !f.opt.UseTrash {
++		t.Fatal("retention changed ordinary delete configuration")
 +	}
 +}
 diff --git a/cmd/serve/s3/multipart.go b/cmd/serve/s3/multipart.go
