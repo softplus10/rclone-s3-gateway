@@ -1,0 +1,40 @@
+name: Gateway
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  writeback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: gateway-${{ runner.os }}-go1.27.3-${{ hashFiles('patches/*.patch') }}
+      - name: Build and test pinned gateway
+        run: ./scripts/build-rclone-gateway.sh --test "$RUNNER_TEMP/rclone-s3-gateway"
+      - name: Conditional writes, recovery and maximum dirty age
+        run: >-
+          python3 scripts/check-rclone-writeback.py
+          --rclone "$RUNNER_TEMP/rclone-s3-gateway"
+          --work-dir "$RUNNER_TEMP/gateway-probe"
+      - name: Upload aggregate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-report
+          path: ${{ runner.temp }}/gateway-probe/report.json
+          if-no-files-found: ignore

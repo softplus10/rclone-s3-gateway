@@ -1,0 +1,9 @@
+/bin/
+/.runtime/
+/reports/
+rclone.conf
+.env
+.env.*
+*.test
+__pycache__/
+*.pyc

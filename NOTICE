@@ -1,0 +1,15 @@
+rclone S3 gateway
+
+The upstream rclone source is pinned to v1.76.0, commit
+e982ff36668f5130d94b4f70409babb3d964df42, and is downloaded during the build.
+rclone is distributed under the MIT license; its copyright notice is retained
+in LICENSE. Patches include context and test code derived from that source.
+
+The gateway entry point, build/check scripts and patches were extracted from
+softplus10/SimultaFS PR #14, commits a442ab1 and eb9411d. The original SimultaFS
+files were distributed under the Unlicense, preserved in
+LICENSES/SimultaFS-Unlicense.txt. The cached replacement patch also derives from
+the local rclone fix commit 188f4c3. No operational credentials, runtime cache or
+private diagnostic reports are part of this repository.
+
+Maintenance in this repository is distributed under the MIT license in LICENSE.
