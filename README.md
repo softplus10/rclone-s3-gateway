@@ -1,14 +1,15 @@
 # rclone S3 gateway
 
-A pinned rclone build with persistent VFS cache fixes for conditional S3 writes
-and a maximum dirty-age deadline for continuously replaced objects. It supports
+A pinned rclone build with persistent VFS cache fixes for conditional S3 writes,
+a maximum dirty-age deadline for continuously replaced objects, and an opt-in
+root-ordered persistent write queue for consistent delayed backend copies. It supports
 Drive, local and memory backends and the `serve s3`, `rc`, `purge` and `version`
 commands.
 
 The build uses rclone **v1.76.0**, commit
-`e982ff36668f5130d94b4f70409babb3d964df42`, and applies the two patches in this
+`e982ff36668f5130d94b4f70409babb3d964df42`, and applies the three patches in this
 repository. It has no SimultaFS source or build dependency. Upgrading the pinned
-upstream requires reviewing and testing both patches.
+upstream requires reviewing and testing all patches and the owned queue packages.
 
 ## Build and verify
 
@@ -32,9 +33,26 @@ replacement growth/shrink, process-crash recovery and exact final backend bytes.
 It also verifies that the backend advances while replacements continue faster
 than the idle writeback timer. The JSON report remains in the work directory;
 the checker removes its backend/cache after success. Diagnostic logs stay local.
-Recorded results: [extraction validation](docs/validation-2026-12-09.md).
+Recorded results: [extraction validation](docs/validation-2026-12-09.md) and
+[historical v1 validation](docs/ordered-validation-2026-12-09.md).
+Current results: [immutable checkpoint validation](docs/validation/immutable-checkpoints-2026-12-09.md)
+and [six-month retention validation](docs/validation/checkpoint-retention-2026-12-09.md).
+Further regressions: [DELETE ordering and retention retry backoff](docs/validation/delete-order-and-retention-backoff-2026-12-09.md).
 
-## Run
+## Ordered replication
+
+For SimultaFS volumes requiring a consistent delayed Drive copy, use
+[ordered writeback](docs/ordered-writeback.md). It persists dependency PUTs, freezes
+a root/header pair, uploads immutable versions and a completion receipt, and delays
+physical GC DELETEs until the required checkpoint is committed remotely. It uses its own queue with
+`--vfs-cache-mode off`; the VFS configuration below does not order objects.
+Unknown outcomes retry the same immutable targets; the greatest completed
+sequence remains authoritative, so late old uploads cannot roll it back. Automatic
+cleanup retains six calendar months of checkpoint metadata and always protects
+the newest pair and reused heads. Read the supported contracts and recovery
+procedure before enabling it.
+
+## Existing VFS mode
 
 Configure the desired remote using the regular rclone CLI. Supply the gateway's
 S3 credentials through `RCLONE_AUTH_KEY`, a JSON string containing

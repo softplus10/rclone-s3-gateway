@@ -26,16 +26,25 @@ if [[ $(git -C "$build_dir/src" rev-parse HEAD) != "$base" ]]; then
   echo 'Unexpected rclone source revision; refusing to build.' >&2
   exit 1
 fi
-for patch in rclone-v1.76.0-writeback.patch rclone-v1.76.0-max-dirty-age.patch; do
+for patch in rclone-v1.76.0-writeback.patch rclone-v1.76.0-max-dirty-age.patch rclone-v1.76.0-ordered-writeback.patch; do
   git -C "$build_dir/src" apply --check "$repo_dir/patches/$patch"
   git -C "$build_dir/src" apply "$repo_dir/patches/$patch"
 done
+mkdir -p -- "$build_dir/src/cmd/serve/s3/ordered"
+cp -- "$repo_dir"/internal/ordered/*.go "$build_dir/src/cmd/serve/s3/ordered/"
+mkdir -p -- "$build_dir/src/lib/orderedpublication"
+cp -- "$repo_dir"/internal/publication/*.go "$build_dir/src/lib/orderedpublication/"
+mkdir -p -- "$build_dir/src/cmd/ordered"
+cp -- "$repo_dir"/internal/orderedcmd/*.go "$build_dir/src/cmd/ordered/"
 cp -- "$repo_dir/cmd/rclone-s3-gateway/main.go" "$build_dir/src/gateway-main.go"
 mkdir -p -- "$(dirname -- "$output")"
 (
   cd -- "$build_dir/src"
   if "$run_tests"; then
-    go test -p 2 ./vfs/vfscache/... ./vfs/vfscommon
+    go test -p 2 ./cmd/serve/s3 ./cmd/serve/s3/ordered ./vfs/vfscache/... ./vfs/vfscommon
+    go vet -p 2 ./backend/drive ./cmd/serve/s3/ordered ./cmd/ordered
+    go test -p 2 ./backend/drive -run '^TestOrderedRoot'
+    go test -race -p 2 ./cmd/serve/s3/ordered
     go test -race -p 2 ./vfs/vfscache -run '^TestCacheMaximumDirtyAgeSurvivesReplacementAndMetadataReload$'
   fi
   go build -p 2 -trimpath \

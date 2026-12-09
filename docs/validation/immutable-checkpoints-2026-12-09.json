@@ -1,0 +1,114 @@
+{
+  "date": "2026-12-09",
+  "layout_version": 2,
+  "journal_schema": 2,
+  "upstream_rclone": "e982ff36668f5130d94b4f70409babb3d964df42",
+  "simultafs_source": "78fd7f4107b23d6c594e7041833840dddafea214",
+  "go_tests": {
+    "fresh_pinned_build": true,
+    "available_s3_suite": true,
+    "ordered_tests_passed": 14,
+    "ordered_helper_skipped": 1,
+    "ordered_race": true,
+    "drive_hooks": true,
+    "vfs_cache_and_writeback": true,
+    "focused_vfs_race": true,
+    "go_vet": true
+  },
+  "reports": {
+    "signed_s3": {
+      "scope": "ordered reachable-graph consistency; process crash, not power loss",
+      "data_failure_and_sigkill_recovery": true,
+      "deferred_delete_and_tombstone": true,
+      "cas_clients": 8,
+      "cas_winners": 1,
+      "cas_conflicts": 7,
+      "multipart_pack_and_root_cas": true,
+      "header_cas_and_pair_export": true,
+      "late_old_completion_ignored": true,
+      "version_failure_recovered_and_deletes_resumed": true,
+      "stable_graph_samples": 1516,
+      "verified": true
+    },
+    "real_drive_graph": {
+      "scope": "ordered reachable-graph consistency; process crash, not power loss",
+      "real_drive": true,
+      "direct_independent_readback": true,
+      "data_upload_interruption_recovered": true,
+      "version_upload_interruption_recovered": true,
+      "normal_deletes_reached_drive_after_completion": true,
+      "header_only_update_published": true,
+      "late_old_completion_cannot_rollback": true,
+      "exported_selected_pair": true,
+      "canonical_mutable_heads_not_written": true,
+      "stable_graph_samples": 6,
+      "verified": true
+    },
+    "simultafs_local_restore": {
+      "scope": "real encrypted SimultaFS; isolated local backend; fresh-copy restore",
+      "client_sha256": "f8571f66913f3cde7cafdeb5f3c421c3729e632d1c134e2853c2aba0d0dd62c0",
+      "format_v10": true,
+      "add_key": true,
+      "change_key": true,
+      "remove_key": true,
+      "header_restore": true,
+      "real_fuse_io": true,
+      "hardlink_rename_unlink": true,
+      "fsync": true,
+      "online_gc": true,
+      "source_fsck": true,
+      "fresh_backend_restore": true,
+      "restored_fsck": true,
+      "restored_fuse_readback": true,
+      "verified": true
+    },
+    "legacy_vfs": {
+      "scope": "Local backend; process-crash recovery only, not power-loss durability or multi-gateway safety",
+      "initial_put_ms": 5.320558964740485,
+      "race": {
+        "clients": 8,
+        "winners": 1,
+        "conflicts": 7
+      },
+      "process_crash_recovery": true,
+      "backend_flush_verified": true,
+      "existing_object_growth": [
+        130,
+        355,
+        387,
+        8192,
+        130,
+        4096
+      ],
+      "directory_expiry_preserves_data_and_etag": true,
+      "pending_replacement_crash_and_flush_verified": true,
+      "maximum_dirty_age": {
+        "writes": 38,
+        "backend_versions_while_writing": 2,
+        "first_flush_seconds": 2.155001829029061,
+        "restart_while_dirty": true
+      },
+      "verified": true,
+      "cleanup_clean": true
+    },
+    "simultafs_drive_restore": {
+      "scope": "real encrypted SimultaFS; isolated Drive backend; fresh-copy restore",
+      "client_sha256": "f8571f66913f3cde7cafdeb5f3c421c3729e632d1c134e2853c2aba0d0dd62c0",
+      "format_v10": true,
+      "add_key": true,
+      "change_key": true,
+      "remove_key": true,
+      "header_restore": true,
+      "real_fuse_io": true,
+      "hardlink_rename_unlink": true,
+      "fsync": true,
+      "online_gc": true,
+      "source_fsck": true,
+      "fresh_backend_restore": true,
+      "restored_fsck": true,
+      "restored_fuse_readback": true,
+      "verified": true,
+      "owned_drive_fixture_deleted": true
+    }
+  }
+}

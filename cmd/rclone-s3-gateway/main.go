@@ -5,6 +5,7 @@ import (
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/memory"
 	"github.com/rclone/rclone/cmd"
+	_ "github.com/rclone/rclone/cmd/ordered"
 	_ "github.com/rclone/rclone/cmd/purge"
 	_ "github.com/rclone/rclone/cmd/rc"
 	_ "github.com/rclone/rclone/cmd/serve/s3"

@@ -1,0 +1,44 @@
+{
+  "date": "2026-12-09",
+  "parent_commit": "7b5f5c120c1e3e268811f43679c34981b0dfdc51",
+  "upstream_rclone": "e982ff36668f5130d94b4f70409babb3d964df42",
+  "binary_sha256": "e0d87bf225af04ee9c6d639821eb8f64128e983a3e24fcbb777391329fca9f31",
+  "full_available_s3_suite": true,
+  "ordered_tests_passed": 27,
+  "ordered_subprocess_helper_skipped": 1,
+  "new_regression_test_functions": 5,
+  "put_delete_restart_failure_cases": [
+    "queued",
+    "put-ack",
+    "completion-ack",
+    "delete-ack"
+  ],
+  "ordered_race": true,
+  "vfs_and_drive_hooks": true,
+  "focused_vfs_race": true,
+  "go_vet": true,
+  "retention_backoff": {
+    "initial_seconds": 60,
+    "maximum_seconds": 3600,
+    "deadline_persisted_across_restart": true,
+    "no_list_while_deferred": true,
+    "normal_publication_and_delete_continue": true,
+    "measured_from_failed_scan_completion": true
+  },
+  "signed_s3": {
+    "scope": "ordered reachable-graph consistency; process crash, not power loss",
+    "post_head_put_delete_sigkill_recovery": true,
+    "data_failure_and_sigkill_recovery": true,
+    "deferred_delete_and_tombstone": true,
+    "cas_clients": 8,
+    "cas_winners": 1,
+    "cas_conflicts": 7,
+    "multipart_pack_and_root_cas": true,
+    "header_cas_and_pair_export": true,
+    "late_old_completion_ignored": true,
+    "version_failure_recovered_and_deletes_resumed": true,
+    "stable_graph_samples": 1419,
+    "verified": true
+  },
+  "scope": "Isolated fault/local backends; process restart/SIGKILL, not power loss. No production or existing Drive data changed."
+}
