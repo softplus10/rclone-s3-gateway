@@ -1,0 +1,498 @@
+{
+  "fixture": "codex-remote-cas-4a70ab66caa411edf765643f59242a12",
+  "scope": "native rclone Drive multipart update with injected If-Match; delayed dispatch is a local transport fault, not a reproduced provider timeout",
+  "upload_cutoff_bytes": 8388608,
+  "objects": [
+    {
+      "key": "probe/volume/namespace/root",
+      "payload_bytes": 16384,
+      "strong_validator_sources": [
+        "v2_resource_etag",
+        "v2_metadata_http"
+      ],
+      "cases": [
+        {
+          "name": "wrong_validator_control",
+          "writes": [
+            {
+              "operation": "wrong-validator",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false
+        },
+        {
+          "provider_validator_changed": true,
+          "provider_version_increased": true,
+          "name": "correct_then_stale_validator",
+          "validator": "v2_resource_etag",
+          "writes": [
+            {
+              "operation": "positive-v2_resource_etag",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "stale-v2_resource_etag",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false
+        },
+        {
+          "provider_validator_changed": true,
+          "provider_version_increased": true,
+          "name": "correct_then_stale_validator",
+          "validator": "v2_metadata_http",
+          "writes": [
+            {
+              "operation": "positive-v2_metadata_http",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "stale-v2_metadata_http",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false
+        },
+        {
+          "name": "concurrent_same_base",
+          "validator": "v2_resource_etag",
+          "writes": [
+            {
+              "operation": "concurrent-B",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "concurrent-A",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false,
+          "final_matches": "A"
+        },
+        {
+          "provider_validator_changed": true,
+          "provider_version_increased": true,
+          "newer_bytes_observed_before_delayed_dispatch": true,
+          "name": "delayed_stale_dispatch",
+          "validator": "v2_resource_etag",
+          "writes": [
+            {
+              "operation": "newer-B",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "delayed-old-A",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false,
+          "final_matches": "old-A"
+        },
+        {
+          "newer_bytes_observed_before_delayed_dispatch": true,
+          "name": "unconditional_delayed_dispatch_control",
+          "writes": [
+            {
+              "operation": "unconditional-newer-B",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": false,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "unconditional-old-A",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": false,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false,
+          "final_matches": "old-A"
+        }
+      ],
+      "cas_verified": false
+    },
+    {
+      "key": "probe/volume/header",
+      "payload_bytes": 4096,
+      "strong_validator_sources": [
+        "v2_resource_etag",
+        "v2_metadata_http"
+      ],
+      "cases": [
+        {
+          "name": "wrong_validator_control",
+          "writes": [
+            {
+              "operation": "wrong-validator",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false
+        },
+        {
+          "provider_validator_changed": true,
+          "provider_version_increased": true,
+          "name": "correct_then_stale_validator",
+          "validator": "v2_resource_etag",
+          "writes": [
+            {
+              "operation": "positive-v2_resource_etag",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "stale-v2_resource_etag",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false
+        },
+        {
+          "provider_validator_changed": true,
+          "provider_version_increased": true,
+          "name": "correct_then_stale_validator",
+          "validator": "v2_metadata_http",
+          "writes": [
+            {
+              "operation": "positive-v2_metadata_http",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "stale-v2_metadata_http",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false
+        },
+        {
+          "name": "concurrent_same_base",
+          "validator": "v2_resource_etag",
+          "writes": [
+            {
+              "operation": "concurrent-B",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "concurrent-A",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false,
+          "final_matches": "A"
+        },
+        {
+          "provider_validator_changed": true,
+          "provider_version_increased": true,
+          "newer_bytes_observed_before_delayed_dispatch": true,
+          "name": "delayed_stale_dispatch",
+          "validator": "v2_resource_etag",
+          "writes": [
+            {
+              "operation": "newer-B",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "delayed-old-A",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": true,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false,
+          "final_matches": "old-A"
+        },
+        {
+          "newer_bytes_observed_before_delayed_dispatch": true,
+          "name": "unconditional_delayed_dispatch_control",
+          "writes": [
+            {
+              "operation": "unconditional-newer-B",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": false,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            },
+            {
+              "operation": "unconditional-old-A",
+              "status": 200,
+              "accepted": true,
+              "wire": [
+                {
+                  "method": "PATCH",
+                  "upload_type": "multipart",
+                  "route": "/upload/drive/v3/files/{fileId}",
+                  "if_match_present": false,
+                  "if_match_exact": true,
+                  "status": 200,
+                  "transport_error": false
+                }
+              ]
+            }
+          ],
+          "latest_bytes_preserved": false,
+          "stale_write_rejected": false,
+          "final_matches": "old-A"
+        }
+      ],
+      "cas_verified": false
+    }
+  ],
+  "owned_fixture_deleted": true,
+  "probe_completed": true,
+  "root_and_header_cas_verified": false
+}
