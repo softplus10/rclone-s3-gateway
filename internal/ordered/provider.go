@@ -14,76 +14,38 @@ func (f *Fs) providerID(r record) (record, error) {
 	allocator, ok := f.remote.(interface {
 		ReserveOrderedID(context.Context) (string, error)
 	})
-	if !ok || r.RemoteID != "" {
+	if !ok {
 		return r, nil
 	}
-	id := ""
-	if r.Root {
-		v, err := f.state(r.Volume)
-		if err != nil {
-			return r, err
-		}
-		id = v.RootID
-		if id == "" {
-			if rootAllocator, ok := f.remote.(interface {
-				ReserveOrderedRootID(context.Context, string) (string, error)
-			}); ok {
-				id, err = rootAllocator.ReserveOrderedRootID(f.ctx, r.Key)
-				if err != nil {
-					return r, err
-				}
-			}
-		}
+	f.lookupMu.Lock()
+	mu := f.lookups["object-id:"+r.Key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		f.lookups["object-id:"+r.Key] = mu
+	}
+	f.lookupMu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	var id string
+	err := f.db.View(func(tx *bolt.Tx) error { id = string(tx.Bucket(providerObjects).Get([]byte(r.Key))); return nil })
+	if err != nil {
+		return r, err
 	}
 	if id == "" {
-		var err error
 		id, err = allocator.ReserveOrderedID(f.ctx)
 		if err != nil {
 			return r, err
 		}
-	}
-	err := f.db.Update(func(tx *bolt.Tx) error {
-		current, ok, err := get[record](tx.Bucket(jobs), seqKey(r.Seq))
+		if id == "" {
+			return r, errors.New("provider allocated an empty object identity")
+		}
+		err = f.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(providerObjects).Put([]byte(r.Key), []byte(id)) })
 		if err != nil {
-			return err
+			return r, err
 		}
-		if !ok {
-			return errors.New("publication job disappeared")
-		}
-		if current.RemoteID == "" {
-			if r.Root {
-				v, _, err := get[volume](tx.Bucket(volumes), []byte(r.Volume))
-				if err != nil {
-					return err
-				}
-				if v.RootID == "" {
-					v.RootID = id
-				} else {
-					id = v.RootID
-				}
-				if err = set(tx.Bucket(volumes), []byte(r.Volume), v); err != nil {
-					return err
-				}
-			}
-			current.RemoteID = id
-			if err = set(tx.Bucket(jobs), seqKey(r.Seq), current); err != nil {
-				return err
-			}
-			h, ok, err := get[record](tx.Bucket(heads), []byte(r.Key))
-			if err != nil {
-				return err
-			}
-			if ok && h.Seq == r.Seq {
-				h.RemoteID = id
-				if err = set(tx.Bucket(heads), []byte(r.Key), h); err != nil {
-					return err
-				}
-			}
-		}
-		r = current
-		return nil
-	})
-	return r, err
+	}
+	r.RemoteID = id
+	return r, nil
 }
 
 // A failed folder create must not produce a second same-named Drive folder on

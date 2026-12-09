@@ -61,7 +61,10 @@ func Open(ctx context.Context, remote fs.Fs, dir string, roots []string, delay t
 	ctx, cancel := context.WithCancel(ctx)
 	f := &Fs{remote: remote, dir: dir, roots: roots, db: db, delay: delay, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), lookups: map[string]*sync.Mutex{}}
 	f.features = (&fs.Features{CanHaveEmptyDirectories: true, PartialUploads: true, Overlay: true, NoMultiThreading: true}).Fill(ctx, f)
-	if e = f.cleanBlobs(); e != nil {
+	if e = f.initializeStreams(); e == nil {
+		e = f.cleanBlobs()
+	}
+	if e != nil {
 		cancel()
 		_ = db.Close()
 		return nil, e
@@ -98,7 +101,7 @@ func (f *Fs) head(key string) (record, bool, error) {
 	return r, ok, e
 }
 func (f *Fs) NewObject(ctx context.Context, key string) (fs.Object, error) {
-	if !clean(key) {
+	if !clean(key) || f.internal(key) {
 		return nil, fs.ErrorObjectNotFound
 	}
 	r, ok, e := f.head(key)
@@ -159,6 +162,9 @@ func (f *Fs) baseline(ctx context.Context, dir string) error {
 	}
 	return f.db.Update(func(tx *bolt.Tx) error {
 		for _, entry := range es {
+			if f.internal(entry.Remote()) {
+				continue
+			}
 			key := []byte(entry.Remote())
 			if o, ok := entry.(fs.Object); ok {
 				if tx.Bucket(heads).Get(key) == nil {
@@ -215,7 +221,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, key string) (fs.Object, er
 		return nil, fs.ErrorCantMove
 	}
 	root, ok := f.domain(key)
-	if !ok {
+	if !ok || f.internal(key) {
 		return nil, errors.New("object is outside configured ordered volumes")
 	}
 	r := o.r
@@ -226,9 +232,12 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, key string) (fs.Object, er
 	if r.Root && r.Size > 64*1024 {
 		return nil, errors.New("ordered root exceeds 64 KiB")
 	}
-	// Network lookup is outside the journal transaction. UUID objects and the
-	// header are immutable in this opt-in mode; root CAS remains server-side.
-	if !r.Root {
+	if key == header(root) && r.Size > 4*1024*1024 {
+		return nil, errors.New("ordered header exceeds 4 MiB")
+	}
+	// Network lookup is outside the journal transaction. Non-head objects are
+	// immutable; root and header use the S3 server's per-key CAS lock.
+	if !mutable(root, key) {
 		old, e := f.NewObject(ctx, key)
 		if e == nil {
 			h, e := old.Hash(ctx, hash.MD5)
@@ -236,7 +245,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, key string) (fs.Object, er
 				return nil, e
 			}
 			if h != r.Hash || old.Size() != r.Size {
-				return nil, errors.New("ordered object/header overwrite is forbidden")
+				return nil, errors.New("ordered immutable object overwrite is forbidden")
 			}
 		} else if !errors.Is(e, fs.ErrorObjectNotFound) {
 			return nil, e
@@ -260,10 +269,10 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, key string) (fs.Object, er
 		if e != nil {
 			return e
 		}
-		if !r.Root && exists && (old.Deleted || (old.Hash != "" && old.Hash != r.Hash) || old.Size != r.Size) {
+		if !mutable(root, key) && exists && (old.Deleted || (old.Hash != "" && old.Hash != r.Hash) || old.Size != r.Size) {
 			return errors.New("concurrent immutable object replacement")
 		}
-		if !r.Root && exists {
+		if !mutable(root, key) && exists {
 			r = old
 			return h.Delete([]byte(o.r.Key))
 		}
@@ -280,7 +289,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, key string) (fs.Object, er
 		if e = h.Delete([]byte(o.r.Key)); e != nil {
 			return e
 		}
-		if r.Root {
+		if mutable(root, key) {
 			v, _, e := get[volume](tx.Bucket(volumes), []byte(root))
 			if e != nil {
 				return e
@@ -304,7 +313,7 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 	if dir == "" {
 		return nil
 	}
-	if !clean(dir) {
+	if !clean(dir) || f.internal(dir) {
 		return errors.New("invalid directory")
 	}
 	allowed := false
@@ -330,6 +339,9 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 }
 
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if f.internal(dir) {
+		return nil, fs.ErrorDirNotFound
+	}
 	if e := f.baseline(ctx, dir); e != nil {
 		return nil, e
 	}
@@ -469,7 +481,15 @@ func (o *object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	remote := o.remote
 	if remote == nil {
 		var e error
-		remote, e = o.f.remote.NewObject(ctx, o.r.Key)
+		key := o.r.Key
+		if o.r.Blob != "" && mutable(o.r.Volume, key) {
+			v, err := o.f.state(o.r.Volume)
+			if err != nil {
+				return nil, err
+			}
+			key = versionKey(v, o.r)
+		}
+		remote, e = o.f.remote.NewObject(ctx, key)
 		if e != nil {
 			return nil, e
 		}

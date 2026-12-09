@@ -29,6 +29,7 @@ var dirs = []byte("dirs")
 var settings = []byte("settings")
 var scans = []byte("scans")
 var providerDirs = []byte("provider-directories")
+var providerObjects = []byte("provider-objects")
 
 type record struct {
 	RemoteID                  string
@@ -41,12 +42,15 @@ type record struct {
 }
 
 type volume struct {
-	RootID            string
-	Root              string
-	Latest, Committed uint64
-	Active, Barrier   uint64
-	Phase             string
-	HoldDeletes       bool
+	RootSent, HeaderSent     string
+	Root                     string
+	Stream                   string
+	Initialized              bool
+	Latest, Committed        uint64
+	Active, Barrier          uint64
+	Phase                    string
+	FrozenRoot, FrozenHeader record
+	FrozenAt                 time.Time
 }
 
 type identity struct {
@@ -118,9 +122,9 @@ func openJournal(remote fs.Fs, dir string, roots []string) (*bolt.DB, error) {
 		return nil, err
 	}
 	digest := sha256.Sum256([]byte(remote.Name() + "\x00" + remote.Root()))
-	want := identity{1, hex.EncodeToString(digest[:]), roots}
+	want := identity{2, hex.EncodeToString(digest[:]), roots}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, n := range [][]byte{heads, jobs, volumes, dirs, settings, scans, providerDirs} {
+		for _, n := range [][]byte{heads, jobs, volumes, dirs, settings, scans, providerDirs, providerObjects} {
 			if _, e := tx.CreateBucketIfNotExists(n); e != nil {
 				return e
 			}
@@ -146,11 +150,14 @@ func openJournal(remote fs.Fs, dir string, roots []string) (*bolt.DB, error) {
 			if !ok {
 				v.Root = root
 			}
-			// A killed publisher may already have committed its request remotely.
-			// Keep every old object in case that request completes late.
-			if v.Phase == "root" {
-				v.HoldDeletes = true
+			if v.Stream == "" {
+				id := make([]byte, 16)
+				if _, e = rand.Read(id); e != nil {
+					return e
+				}
+				v.Stream = hex.EncodeToString(id)
 			}
+
 			if e = set(tx.Bucket(volumes), []byte(root), v); e != nil {
 				return e
 			}
@@ -195,6 +202,22 @@ func (f *Fs) cleanBlobs() error {
 			} else if r.Blob != "" {
 				live[r.Blob] = true
 			}
+		}
+		if err := tx.Bucket(volumes).ForEach(func(_, p []byte) error {
+			var v volume
+			if e := json.Unmarshal(p, &v); e != nil {
+				return e
+			}
+			if v.Active != 0 {
+				for _, r := range []record{v.FrozenRoot, v.FrozenHeader} {
+					if r.Blob != "" {
+						live[r.Blob] = true
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		return tx.Bucket(jobs).ForEach(func(_, p []byte) error {
 			var r record

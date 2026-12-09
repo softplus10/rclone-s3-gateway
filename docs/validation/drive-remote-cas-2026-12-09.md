@@ -63,7 +63,8 @@ The root payload is 16 KiB and the header payload is 4 KiB. Both are opaque
 synthetic bytes; no actual SimultaFS volume is formatted or mounted. Their sizes
 select the same native small-object update branch used by the gateway (default
 upload cutoff: 8 MiB). Header updates are tested directly in the backend: the
-ordered gateway's current create-only-header policy remains unchanged.
+then-current ordered gateway used a create-only-header policy. The later v2
+checkpoint publisher allows conditional header replacement.
 
 For concurrent writes, two native rclone updates capture the same validator and
 are released together at the HTTP upload boundary. A usable content CAS must
@@ -111,7 +112,8 @@ copy at `drive.go:1523` (`tempF := *f`). PR #1 adds a value `sync.Mutex` for the
 provider-ID pool to `Fs`, which makes that existing struct copy trigger
 `copylocks`. The warning is in the patched backend, not the new probe. No
 production patch was changed in this measurement branch. This warning is separate
-from the completed live CAS experiments and should be cleaned up in PR #1.
+from the completed live CAS experiments. The subsequent immutable-checkpoint
+change uses a shared mutex pointer and passes the Drive/package vet checks.
 
 ## Consequence
 

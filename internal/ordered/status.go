@@ -38,13 +38,12 @@ type Status struct {
 	PendingDeletes int            `json:"pendingDeletes"`
 }
 type VolumeStatus struct {
-	Root        string `json:"root"`
-	Latest      uint64 `json:"latest"`
-	Committed   uint64 `json:"committed"`
-	Active      uint64 `json:"active"`
-	Barrier     uint64 `json:"barrier"`
-	Phase       string `json:"phase"`
-	HoldDeletes bool   `json:"holdDeletes"`
+	Root      string `json:"root"`
+	Latest    uint64 `json:"latest"`
+	Committed uint64 `json:"committed"`
+	Active    uint64 `json:"active"`
+	Barrier   uint64 `json:"barrier"`
+	Phase     string `json:"phase"`
 }
 
 func (f *Fs) Status() (out Status, err error) {
@@ -54,7 +53,7 @@ func (f *Fs) Status() (out Status, err error) {
 			if e := json.Unmarshal(p, &v); e != nil {
 				return e
 			}
-			out.Volumes = append(out.Volumes, VolumeStatus{v.Root, v.Latest, v.Committed, v.Active, v.Barrier, v.Phase, v.HoldDeletes})
+			out.Volumes = append(out.Volumes, VolumeStatus{v.Root, v.Latest, v.Committed, v.Active, v.Barrier, v.Phase})
 			return nil
 		}); e != nil {
 			return e

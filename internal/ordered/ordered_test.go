@@ -22,8 +22,6 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	fsobject "github.com/rclone/rclone/fs/object"
-	"github.com/rclone/rclone/lib/orderedpublication"
-	bolt "go.etcd.io/bbolt"
 )
 
 const testRoot = "bucket/volume/namespace/root"
@@ -108,9 +106,27 @@ func (o *faultObject) Remove(ctx context.Context) error {
 	}
 	return e
 }
+func publishedHead(remote fs.Fs, root, key string) ([]byte, error) {
+	c, e := LatestCheckpoint(context.Background(), remote, root)
+	if e == nil {
+		ref := c.Root
+		if key == header(root) {
+			ref = c.Header
+		}
+		return ReadHead(context.Background(), remote, ref)
+	}
+	if !errors.Is(e, ErrNoCheckpoint) {
+		return nil, e
+	}
+	o, e := remote.NewObject(context.Background(), key)
+	if e != nil {
+		return nil, e
+	}
+	return read(o)
+}
 func (f *faultFs) check() {
 	for _, root := range f.roots {
-		o, e := f.Fs.NewObject(context.Background(), root)
+		p, e := publishedHead(f.Fs, root, root)
 		if errors.Is(e, fs.ErrorObjectNotFound) {
 			continue
 		}
@@ -118,17 +134,12 @@ func (f *faultFs) check() {
 			f.violations = append(f.violations, e.Error())
 			continue
 		}
-		p, e := read(o)
-		if e != nil {
+		var x testTree
+		if e = json.Unmarshal(p, &x); e != nil {
 			f.violations = append(f.violations, e.Error())
 			continue
 		}
-		var x testTree
-		if e = json.Unmarshal(p, &x); e != nil {
-			f.violations = append(f.violations, "partial root: "+e.Error())
-			continue
-		}
-		if _, e = f.Fs.NewObject(context.Background(), header(root)); e != nil {
+		if _, e = publishedHead(f.Fs, root, header(root)); e != nil {
 			f.violations = append(f.violations, "missing header")
 		}
 		for _, key := range x.Refs {
@@ -209,11 +220,17 @@ func remove(t *testing.T, f *Fs, key string) {
 }
 func version(t *testing.T, f fs.Fs, root string) int {
 	t.Helper()
-	o, e := f.NewObject(context.Background(), root)
-	if e != nil {
-		t.Fatal(e)
+	var p []byte
+	var e error
+	if _, local := f.(*Fs); local {
+		var o fs.Object
+		o, e = f.NewObject(context.Background(), root)
+		if e == nil {
+			p, e = read(o)
+		}
+	} else {
+		p, e = publishedHead(f, root, root)
 	}
-	p, e := read(o)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -333,86 +350,112 @@ func TestFrozenCheckpointKeepsNewWritesAndPendingPut(t *testing.T) {
 	r.safe(t)
 }
 
-func TestUncertainRootRetainsOldObjectsAcrossRestartAndLateCompletion(t *testing.T) {
+func TestLostCompletionAckAndLateOldReceiptCannotRollback(t *testing.T) {
 	r := newRemote(t)
 	seed(t, r)
 	dir := t.TempDir()
 	f := openTest(t, r, dir)
 	key := testPrefix + "packs/new"
 	accept(t, f, key, []byte("new"))
-	oldRoot := tree(1, key)
-	accept(t, f, testRoot, oldRoot)
+	accept(t, f, testRoot, tree(1, key))
 	remove(t, f, testPrefix+"packs/old")
-	r.after = func(k string) error {
-		if k == testRoot {
-			return errors.New("response lost AFTER root applied")
+	r.after = func(key string) error {
+		if strings.Contains(key, "/commits/") {
+			return errors.New("completion response lost")
 		}
 		return nil
 	}
 	if e := f.advance(testRoot); e == nil {
-		t.Fatal("expected ambiguous outcome")
+		t.Fatal("expected lost acknowledgement")
 	}
-	r.safe(t)
-	if e := f.Close(); e != nil {
+	old, e := LatestCheckpoint(context.Background(), r, testRoot)
+	if e != nil {
+		t.Fatal(e)
+	}
+	v, _ := f.state(testRoot)
+	oldKey := completionKey(v)
+	oldObject, e := r.Fs.NewObject(context.Background(), oldKey)
+	if e != nil {
+		t.Fatal(e)
+	}
+	oldBytes, e := read(oldObject)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = f.Close(); e != nil {
 		t.Fatal(e)
 	}
 	r.after = nil
 	f = openTest(t, r, dir)
-	if e := f.advance(testRoot); e != nil {
+	if e = f.advance(testRoot); e != nil {
 		t.Fatal(e)
 	}
+	assertMissing(t, r, testPrefix+"packs/old")
 	accept(t, f, testRoot, tree(2))
 	remove(t, f, key)
-	if e := f.advance(testRoot); e != nil {
+	if e = f.advance(testRoot); e != nil {
 		t.Fatal(e)
 	}
-	s, e := f.Status()
-	if e != nil {
-		t.Fatal(e)
+	assertMissing(t, r, key)
+	// A late request addresses its immutable OLD receipt and head objects only.
+	rawPut(t, r, oldKey, oldBytes)
+	if version(t, r, testRoot) != 2 {
+		t.Fatal("old receipt rolled back selection")
 	}
-	if !s.Volumes[0].HoldDeletes || s.PendingDeletes != 2 {
-		t.Fatalf("uncertain-root hold was lost: %+v", s)
+	selected, e := LatestCheckpoint(context.Background(), r, testRoot)
+	if e != nil || selected.Sequence <= old.Sequence {
+		t.Fatal("greatest sequence not selected", e)
 	}
-	// Model an earlier HTTP request completing after the newer checkpoint.
-	rawPut(t, r.Fs, testRoot, oldRoot)
-	r.mu.Lock()
-	r.check()
-	r.mu.Unlock()
+	status, e := f.Status()
+	if e != nil || status.PendingDeletes != 0 {
+		t.Fatal("reclamation did not resume", e, status)
+	}
 	r.safe(t)
-	for _, k := range []string{key, testPrefix + "packs/old"} {
-		if _, e = r.NewObject(context.Background(), k); e != nil {
-			t.Fatal("uncertain root lost data", e)
-		}
-	}
 }
 
-func TestPersistedInFlightRootMarkerIsConservative(t *testing.T) {
+func TestFrozenPairSurvivesHeaderAndRootUpdates(t *testing.T) {
 	r := newRemote(t)
 	seed(t, r)
-	dir := t.TempDir()
-	f := openTest(t, r, dir)
+	f := openTest(t, r, t.TempDir())
 	accept(t, f, testRoot, tree(1))
-	remove(t, f, testPrefix+"packs/old")
-	if e := f.db.Update(func(tx *bolt.Tx) error {
-		v, _, e := get[volume](tx.Bucket(volumes), []byte(testRoot))
-		if e != nil {
-			return e
+	accept(t, f, header(testRoot), []byte("header-one"))
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.before = func(ctx context.Context, key string) error {
+		if strings.Contains(key, "/versions/root/") {
+			once.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
-		v.Active = v.Latest
-		v.Barrier = v.Latest
-		v.Phase = "root"
-		return set(tx.Bucket(volumes), []byte(testRoot), v)
-	}); e != nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.advance(testRoot) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("version upload not reached")
+	}
+	accept(t, f, header(testRoot), []byte("header-two"))
+	accept(t, f, testRoot, tree(2))
+	close(release)
+	if e := <-done; e != nil {
 		t.Fatal(e)
 	}
-	_ = f.Close()
-	f = openTest(t, r, dir)
-	if e := f.advance(testRoot); e != nil {
+	body, e := publishedHead(r, testRoot, header(testRoot))
+	if e != nil || string(body) != "header-one" || version(t, r, testRoot) != 1 {
+		t.Fatal("mixed checkpoint pair", e, string(body))
+	}
+	r.before = nil
+	if e = f.advance(testRoot); e != nil {
 		t.Fatal(e)
 	}
-	s, e := f.Status()
-	if e != nil || !s.Volumes[0].HoldDeletes {
-		t.Fatalf("crashed root not fenced: %+v %v", s, e)
+	body, e = publishedHead(r, testRoot, header(testRoot))
+	if e != nil || string(body) != "header-two" || version(t, r, testRoot) != 2 {
+		t.Fatal("new pair not published", e)
 	}
 	r.safe(t)
 }
@@ -458,8 +501,12 @@ func TestHeaderInitializationAndImmutableUUIDs(t *testing.T) {
 		t.Fatal("initial header did not close the checkpoint")
 	}
 	r.safe(t)
-	if _, e := tryAccept(f, header(testRoot), []byte("another header")); e == nil {
-		t.Fatal("header mutation must require offline maintenance")
+	accept(t, f, header(testRoot), []byte("another header"))
+	if e := f.advance(testRoot); e != nil {
+		t.Fatal(e)
+	}
+	if body, e := publishedHead(r, testRoot, header(testRoot)); e != nil || string(body) != "another header" {
+		t.Fatal("header-only update not published", e)
 	}
 	p := testPrefix + "packs/key"
 	accept(t, f, p, []byte("a"))
@@ -523,49 +570,29 @@ func TestCorruptQueueBlobCannotBecomeRemoteDependency(t *testing.T) {
 	r.safe(t)
 }
 
-func TestBackendRetryCannotHideRootUncertainty(t *testing.T) {
-	r := newRemote(t)
-	seed(t, r)
-	f := openTest(t, r, t.TempDir())
-	accept(t, f, testRoot, tree(1))
-	remove(t, f, testPrefix+"packs/old")
-	r.before = func(ctx context.Context, key string) error {
-		if key == testRoot {
-			return orderedpublication.Uncertain(ctx)
-		}
-		return nil
-	}
-	if e := f.advance(testRoot); e != nil {
-		t.Fatal(e)
-	}
-	s, e := f.Status()
-	if e != nil || !s.Volumes[0].HoldDeletes {
-		t.Fatalf("hidden retry cleared delete hold: %+v %v", s, e)
-	}
-	r.safe(t)
-}
-
-func TestRejectedRootRetriesWithoutBlockingReclamation(t *testing.T) {
+func TestCompletionFailureDoesNotReleaseDelete(t *testing.T) {
 	r := newRemote(t)
 	seed(t, r)
 	f := openTest(t, r, t.TempDir())
 	accept(t, f, testRoot, tree(1))
 	remove(t, f, testPrefix+"packs/old")
 	r.before = func(_ context.Context, k string) error {
-		if k == testRoot {
-			return orderedpublication.Rejected(errors.New("quota rejected"))
+		if strings.Contains(k, "/commits/") {
+			return errors.New("provider unavailable")
 		}
 		return nil
 	}
 	if e := f.advance(testRoot); e == nil {
 		t.Fatal("expected rejection")
 	}
-	s, e := f.Status()
-	if e != nil || s.Volumes[0].HoldDeletes {
-		t.Fatal("rejection held DELETE", e, s)
+	if version(t, r, testRoot) != 0 {
+		t.Fatal("uncompleted heads became visible")
+	}
+	if _, e := r.NewObject(context.Background(), testPrefix+"packs/old"); e != nil {
+		t.Fatal("DELETE passed missing receipt")
 	}
 	r.before = nil
-	if e = f.advance(testRoot); e != nil {
+	if e := f.advance(testRoot); e != nil {
 		t.Fatal(e)
 	}
 	assertMissing(t, r, testPrefix+"packs/old")
@@ -588,7 +615,7 @@ func TestOrderedCrashHelper(t *testing.T) {
 	accept(t, f, testRoot, tree(1, key))
 	remove(t, f, testPrefix+"packs/old")
 	r.before = func(ctx context.Context, k string) error {
-		if k == testRoot {
+		if strings.Contains(k, "/commits/") {
 			if e := os.WriteFile(filepath.Join(dir, "inflight"), []byte("root"), 0600); e != nil {
 				return e
 			}
@@ -602,7 +629,7 @@ func TestOrderedCrashHelper(t *testing.T) {
 	}
 }
 
-func TestProcessKillDuringRootPublicationRecoversConservatively(t *testing.T) {
+func TestProcessKillDuringCompletionResumesAndReclaims(t *testing.T) {
 	dir := t.TempDir()
 	if e := os.Mkdir(filepath.Join(dir, "queue"), 0700); e != nil {
 		t.Fatal(e)
@@ -649,12 +676,10 @@ func TestProcessKillDuringRootPublicationRecoversConservatively(t *testing.T) {
 		t.Fatal("root checkpoint did not resume")
 	}
 	s, e := f.Status()
-	if e != nil || !s.Volumes[0].HoldDeletes {
+	if e != nil || s.PendingDeletes != 0 {
 		t.Fatalf("SIGKILL lost root uncertainty marker: %+v %v", s, e)
 	}
-	if _, e = base.NewObject(context.Background(), testPrefix+"packs/old"); e != nil {
-		t.Fatal("old root's data was deleted after uncertain publication")
-	}
+	assertMissing(t, base, testPrefix+"packs/old")
 }
 
 func TestDirectoryIdentitySurvivesRestartAndRejectsDuplicate(t *testing.T) {
@@ -694,26 +719,13 @@ func (r *idRemote) ReserveOrderedID(context.Context) (string, error) {
 	return fmt.Sprintf("file-%d", r.allocated), nil
 }
 
-func TestFileIdentityAndImmutableDedupSurviveRestart(t *testing.T) {
+func TestProviderIdentitiesAreStablePerPhysicalVersion(t *testing.T) {
 	r := &idRemote{faultFs: newRemote(t)}
 	seed(t, r.faultFs)
 	dir := t.TempDir()
 	f := openTest(t, r, dir)
-	key := testPrefix + "packs/stable"
-	accept(t, f, key, []byte("data"))
-	h, _, _ := f.head(key)
-	first, e := f.providerID(h)
-	if e != nil {
-		t.Fatal(e)
-	}
-	accept(t, f, key, []byte("data"))
-	h, _, _ = f.head(key)
-	if h.Seq != first.Seq || h.RemoteID != first.RemoteID {
-		t.Fatal("identical immutable PUT lost publication identity")
-	}
-	accept(t, f, testRoot, tree(1, key))
-	h, _, _ = f.head(testRoot)
-	root, e := f.providerID(h)
+	physical := record{Key: testPrefix + "packs/stable"}
+	first, e := f.providerID(physical)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -721,14 +733,64 @@ func TestFileIdentityAndImmutableDedupSurviveRestart(t *testing.T) {
 		t.Fatal(e)
 	}
 	f = openTest(t, r, dir)
-	retry, e := f.providerID(first)
-	if e != nil || retry.RemoteID != first.RemoteID {
-		t.Fatalf("data retry changed identity: %v", e)
+	retry, e := f.providerID(physical)
+	if e != nil || retry.RemoteID != first.RemoteID || r.allocated != 1 {
+		t.Fatal("retry changed identity", e)
 	}
-	accept(t, f, testRoot, tree(2, key))
-	h, _, _ = f.head(testRoot)
-	next, e := f.providerID(h)
-	if e != nil || next.RemoteID != root.RemoteID || r.allocated != 2 {
-		t.Fatalf("root retry changed identity: %v allocated=%d", e, r.allocated)
+	other, e := f.providerID(record{Key: physical.Key + "-new-version"})
+	if e != nil || other.RemoteID == first.RemoteID {
+		t.Fatal("different versions reused provider ID", e)
+	}
+}
+
+func TestLostJournalRefusesExistingStreamAndExportIsComplete(t *testing.T) {
+	r := newRemote(t)
+	seed(t, r)
+	f := openTest(t, r, t.TempDir())
+	accept(t, f, testRoot, tree(1))
+	if e := f.advance(testRoot); e != nil {
+		t.Fatal(e)
+	}
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	if other, e := Open(context.Background(), r, dir, []string{testRoot}, time.Hour); e == nil {
+		_ = other.Close()
+		t.Fatal("new journal reused an existing stream")
+	}
+	output := filepath.Join(t.TempDir(), "heads")
+	if _, e := ExportHeads(context.Background(), r, testRoot, output); e != nil {
+		t.Fatal(e)
+	}
+	p, e := os.ReadFile(filepath.Join(output, testRoot))
+	if e != nil || !bytes.Equal(p, tree(1)) {
+		t.Fatal("export root mismatch", e)
+	}
+	if _, e = ExportHeads(context.Background(), r, testRoot, output); e == nil {
+		t.Fatal("export overwrote existing output")
+	}
+	entries, e := f.List(context.Background(), strings.TrimSuffix(testPrefix, "/"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, entry := range entries {
+		if f.internal(entry.Remote()) {
+			t.Fatal("internal metadata leaked into S3 LIST")
+		}
+	}
+}
+
+func TestGreatestMalformedReceiptFailsClosed(t *testing.T) {
+	r := newRemote(t)
+	seed(t, r)
+	f := openTest(t, r, t.TempDir())
+	accept(t, f, testRoot, tree(1))
+	if e := f.advance(testRoot); e != nil {
+		t.Fatal(e)
+	}
+	v, _ := f.state(testRoot)
+	v.Active = v.Committed + 100
+	rawPut(t, r.Fs, completionKey(v), []byte("truncated"))
+	if _, e := LatestCheckpoint(context.Background(), r, testRoot); e == nil {
+		t.Fatal("corrupt greatest receipt fell back to old tree")
 	}
 }

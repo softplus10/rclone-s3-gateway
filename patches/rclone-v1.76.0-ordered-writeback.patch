@@ -1,5 +1,5 @@
 diff --git a/backend/drive/drive.go b/backend/drive/drive.go
-index 2ae4688..e6fdf08 100644
+index 2ae4688..57846b8 100644
 --- a/backend/drive/drive.go
 +++ b/backend/drive/drive.go
 @@ -44,6 +44,7 @@ import (
@@ -14,7 +14,7 @@ index 2ae4688..e6fdf08 100644
  
  // Fs represents a remote drive server
  type Fs struct {
-+	orderedIDsMu     sync.Mutex
++	orderedIDsMu     *sync.Mutex
 +	orderedIDs       []string
  	name             string             // name of this remote
  	root             string             // the path we are working on
@@ -38,7 +38,15 @@ index 2ae4688..e6fdf08 100644
  	if fserrors.ContextError(ctx, &err) {
  		return false, err
  	}
-@@ -1770,14 +1785,22 @@ func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut strin
+@@ -1408,6 +1423,7 @@ func newFs(ctx context.Context, name, path string, m configmap.Mapper) (*Fs, err
+ 		listRempties:    make(map[string]struct{}),
+ 		dirResourceKeys: new(sync.Map),
+ 		permissionsMu:   new(sync.Mutex),
++		orderedIDsMu:    new(sync.Mutex),
+ 		permissions:     make(map[string]*drive.Permission),
+ 	}
+ 	f.isTeamDrive = opt.TeamDriveID != ""
+@@ -1770,14 +1786,22 @@ func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut strin
  		}
  		return false
  	})
@@ -62,7 +70,7 @@ index 2ae4688..e6fdf08 100644
  		Name:     leaf,
  		MimeType: driveFolderType,
  		Parents:  []string{pathID},
-@@ -1796,6 +1819,16 @@ func (f *Fs) createDir(ctx context.Context, pathID, leaf string, metadata fs.Met
+@@ -1796,6 +1820,16 @@ func (f *Fs) createDir(ctx context.Context, pathID, leaf string, metadata fs.Met
  			Context(ctx).Do()
  		return f.shouldRetry(ctx, err)
  	})
@@ -79,7 +87,7 @@ index 2ae4688..e6fdf08 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -2536,6 +2569,24 @@ func (f *Fs) createFileInfo(ctx context.Context, remote string, modTime time.Tim
+@@ -2536,6 +2570,24 @@ func (f *Fs) createFileInfo(ctx context.Context, remote string, modTime time.Tim
  //
  // The new object may have been created if an error is returned
  func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
@@ -104,7 +112,7 @@ index 2ae4688..e6fdf08 100644
  	existingObj, err := f.NewObject(ctx, src.Remote())
  	switch err {
  	case nil:
-@@ -2595,6 +2646,9 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo,
+@@ -2595,6 +2647,9 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo,
  	if err != nil {
  		return nil, err
  	}
@@ -114,7 +122,7 @@ index 2ae4688..e6fdf08 100644
  
  	var info *drive.File
  	if size >= 0 && size < int64(f.opt.UploadCutoff) {
-@@ -2626,6 +2680,55 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo,
+@@ -2626,6 +2681,55 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo,
  	return f.newObjectWithInfo(ctx, remote, info)
  }
  

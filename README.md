@@ -1,6 +1,6 @@
 # rclone S3 gateway
 
-A pinned rclone build with persistent VFS cache fixes for conditional S3 writes
+A pinned rclone build with persistent VFS cache fixes for conditional S3 writes,
 a maximum dirty-age deadline for continuously replaced objects, and an opt-in
 root-ordered persistent write queue for consistent delayed backend copies. It supports
 Drive, local and memory backends and the `serve s3`, `rc`, `purge` and `version`
@@ -34,17 +34,18 @@ It also verifies that the backend advances while replacements continue faster
 than the idle writeback timer. The JSON report remains in the work directory;
 the checker removes its backend/cache after success. Diagnostic logs stay local.
 Recorded results: [extraction validation](docs/validation-2026-12-09.md) and
-[ordered writeback validation](docs/ordered-validation-2026-12-09.md).
+[historical v1 validation](docs/ordered-validation-2026-12-09.md).
+Current results: [immutable checkpoint validation](docs/validation/immutable-checkpoints-2026-12-09.md).
 
 ## Ordered replication
 
 For SimultaFS volumes requiring a consistent delayed Drive copy, use
 [ordered writeback](docs/ordered-writeback.md). It persists dependency PUTs, freezes
-a root checkpoint, uploads dependencies before that root, and delays physical GC
-DELETEs until the required root is committed remotely. It uses its own queue with
+a root/header pair, uploads immutable versions and a completion receipt, and delays
+physical GC DELETEs until the required checkpoint is committed remotely. It uses its own queue with
 `--vfs-cache-mode off`; the VFS configuration below does not order objects.
-Ambiguous root outcomes persistently suspend physical deletion while uploads
-continue. Read the supported contracts and recovery procedure before enabling it.
+Unknown outcomes retry the same immutable targets; the greatest completed
+sequence remains authoritative, so late old uploads cannot roll it back. Read the supported contracts and recovery procedure before enabling it.
 
 ## Existing VFS mode
 

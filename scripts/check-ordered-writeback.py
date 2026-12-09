@@ -13,6 +13,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import socket
@@ -55,9 +56,12 @@ class Probe:
         self.access, self.secret = 'probe-' + secrets.token_hex(8), secrets.token_hex(24)
         self.proc, self.log = None, None
         self.remote = None
+        self.config = args.config
         if args.drive_remote:
             assert args.control_rclone and args.config, 'Drive checks require --control-rclone and --config'
             self.remote = args.drive_remote.rstrip('/') + '/codex-ordered-' + uuid.uuid4().hex
+            self.config = str(self.work / 'rclone.conf')
+            Path(self.config).write_bytes(Path(args.config).read_bytes())
         self.errors, self.samples = [], 0
         self.stopped = threading.Event()
 
@@ -66,7 +70,7 @@ class Probe:
         env['RCLONE_AUTH_KEY'] = json.dumps(self.access + ',' + self.secret)
         self.log = (self.work / 'gateway.log').open('ab')
         command = [str(Path(self.args.rclone).resolve()), 'serve', 's3', self.remote or str(self.backend),
-                   '--config', self.args.config if self.remote else '/dev/null',
+                   '--config', self.config if self.remote else '/dev/null',
                    '--addr', f'127.0.0.1:{self.port}', '--ordered-writeback-dir', str(self.queue),
                    '--ordered-root', 'probe/' + ROOT, '--ordered-writeback-interval', '200ms',
                    '--vfs-cache-mode', 'off', '--force-path-style', '--etag-hash', 'MD5',
@@ -155,22 +159,71 @@ class Probe:
         status = self.status()
         return all(v['committed'] >= v['latest'] and v['latest'] > 0 for v in status['volumes'])
 
-    def direct(self, key):
+    def raw(self, key):
         if not self.remote:
             try:
-                return (self.backend / 'probe' / key).read_bytes()
+                return (self.backend / key).read_bytes()
             except FileNotFoundError:
                 return None
-        result = subprocess.run([self.args.control_rclone, '--config', self.args.config,
-                                 'cat', self.remote + '/probe/' + key], capture_output=True, timeout=90)
+        result = subprocess.run([self.args.control_rclone, '--config', self.config,
+                                 'cat', self.remote + '/' + key], capture_output=True, timeout=90)
         if result.returncode == 0:
             return result.stdout
-        if b'not found' in result.stderr.lower() or b'doesn\'t exist' in result.stderr.lower():
+        if b'not found' in result.stderr.lower() or b"doesn't exist" in result.stderr.lower():
             return None
         raise AssertionError('independent Drive read failed: ' + result.stderr.decode(errors='replace')[:250])
 
+    def checkpoint(self):
+        base = 'probe/' + PREFIX + '.rclone-ordered/'
+        if self.remote:
+            result = subprocess.run([self.args.control_rclone, '--config', self.config,
+                                     'lsjson', '--recursive', '--files-only', self.remote + '/' + base],
+                                    capture_output=True, timeout=90)
+            if result.returncode:
+                if b'not found' in result.stderr.lower():
+                    return None
+                raise AssertionError('independent completion LIST failed')
+            paths = [base + x['Path'] for x in json.loads(result.stdout)]
+        else:
+            paths = [str(x.relative_to(self.backend)) for x in (self.backend / base).glob('*/commits/*.json')]
+        commits = [(int(x.rsplit('/', 1)[1][:-5]), x) for x in paths
+                   if re.search(r'/[0-9a-f]{32}/commits/[0-9]{20}\.json$', x)]
+        if not commits:
+            return None
+        sequence, key = max(commits)
+        marker = self.raw(key)
+        assert marker is not None, 'greatest completion disappeared'
+        selected = json.loads(marker)
+        assert selected['version'] == 2 and selected['sequence'] == sequence
+        selected['_key'], selected['_bytes'] = key, marker
+        return selected
+
+    def head(self, reference):
+        data = self.raw(reference['object'])
+        assert data is not None and len(data) == reference['size']
+        assert hashlib.md5(data).hexdigest() == reference['md5']
+        return data
+
+    def direct(self, key):
+        if key in (ROOT, PREFIX + 'header'):
+            selected = self.checkpoint()
+            if selected:
+                return self.head(selected['root' if key == ROOT else 'header'])
+        return self.raw('probe/' + key)
+
+    def export_heads(self, root_bytes, header_bytes):
+        output = self.work / 'exported'
+        result = subprocess.run([self.args.rclone, 'ordered', 'export-heads', self.remote or str(self.backend),
+                                 '--config', self.config if self.remote else '/dev/null',
+                                 '--root', 'probe/' + ROOT, '--output', str(output)],
+                                capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr.decode(errors='replace')[:200]
+        assert (output / 'probe' / ROOT).read_bytes() == root_bytes
+        assert (output / 'probe' / PREFIX / 'header').read_bytes() == header_bytes
+
     def verify(self):
-        before = self.direct(ROOT)
+        selected = self.checkpoint()
+        before = self.head(selected['root']) if selected else self.raw('probe/' + ROOT)
         if before is None:
             return False
         failure = None
@@ -189,14 +242,16 @@ class Probe:
                 for child, checksum in node.get('refs', {}).items():
                     visit(child, checksum)
             root = json.loads(before)
-            assert self.direct(PREFIX + 'header') == b'test-header'
+            head_bytes = self.head(selected['header']) if selected else self.raw('probe/' + PREFIX + 'header')
+            assert head_bytes is not None and head_bytes.startswith(b'test-header')
             for key, digest in root['refs'].items():
                 visit(key, digest)
         except (AssertionError, ValueError) as error:
             failure = error
         # A live external reader is not itself a pinned snapshot. Discard a
         # sample if the root changed while its graph was being traversed.
-        if before != self.direct(ROOT):
+        after = self.checkpoint()
+        if (selected or {}).get('sequence') != (after or {}).get('sequence'):
             return False
         if failure:
             raise failure
@@ -214,7 +269,7 @@ class Probe:
     def cleanup_drive(self):
         if self.remote:
             assert '/codex-ordered-' in self.remote
-            subprocess.run([self.args.control_rclone, '--config', self.args.config,
+            subprocess.run([self.args.control_rclone, '--config', self.config,
                             'purge', self.remote], check=True, timeout=120, capture_output=True)
 
 
@@ -246,7 +301,9 @@ def local_checks(p):
     observer = threading.Thread(target=p.monitor, daemon=True)
     observer.start()
     packs = p.backend / 'probe' / PREFIX / 'packs'
-    namespace = p.backend / 'probe' / PREFIX / 'namespace'
+    first_checkpoint = p.checkpoint()
+    root_versions = p.backend / 'probe' / PREFIX / '.rclone-ordered' / first_checkpoint['stream'] / 'versions' / 'root'
+    assert p.raw('probe/' + ROOT) is None and p.raw('probe/' + PREFIX + 'header') is None
     try:
         packs.chmod(0o500)
         files1, root1 = graph(1, 262144)
@@ -310,7 +367,20 @@ def local_checks(p):
         wait(p.settled, 'CAS winner checkpoint')
         assert p.direct(ROOT) == winners[0]
 
-        namespace.chmod(0o500)
+        header_candidates = [b'test-header-new-0', b'test-header-new-1']
+        header_barrier = threading.Barrier(2)
+        def header_contender(body):
+            header_barrier.wait()
+            return body, p.request('PUT', PREFIX + 'header', body,
+                                   {'if-match': '"' + hashlib.md5(b'test-header').hexdigest() + '"'})[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            header_results = list(pool.map(header_contender, header_candidates))
+        assert sorted(status for _, status in header_results) == [200, 412]
+        winning_header = next(body for body, status in header_results if status == 200)
+        wait(p.settled, 'header-only CAS checkpoint')
+        assert p.direct(PREFIX + 'header') == winning_header and p.direct(ROOT) == winners[0]
+
+        root_versions.chmod(0o500)
         key2 = PREFIX + 'packs/p2'
         data2 = b'new-data-2'
         root2 = json.dumps({'version': 2, 'refs': {key2: hashlib.sha256(data2).hexdigest()}}).encode()
@@ -318,23 +388,28 @@ def local_checks(p):
         p.put(ROOT, root2, winners[0])
         for key in files1:
             assert p.request('DELETE', key)[0] == 204
-        wait(lambda: p.status()['volumes'][0]['holdDeletes'], 'uncertain root delete hold')
+        wait(lambda: p.status()['volumes'][0]['phase'] == 'versions', 'failed version upload')
         assert p.direct(ROOT) == winners[0] and p.verify()
         p.stop(kill=True)
-        namespace.chmod(0o700)
+        root_versions.chmod(0o700)
         p.start()
         wait(p.settled, 'root failure recovery')
         status = p.status()
-        assert status['volumes'][0]['holdDeletes'] and status['pendingDeletes'] == len(files1)
-        assert p.direct(ROOT) == root2 and all(p.direct(k) is not None for k in files1)
+        wait(lambda: p.status()['pendingDeletes'] == 0, 'delete recovery after version failure')
+        assert p.direct(ROOT) == root2 and all(p.direct(k) is None for k in files1)
         assert p.verify()
+        (p.backend / first_checkpoint['_key']).write_bytes(first_checkpoint['_bytes'])
+        assert p.direct(ROOT) == root2 and p.verify()
+        p.stop()
+        p.export_heads(root2, winning_header)
         return {'data_failure_and_sigkill_recovery': True, 'deferred_delete_and_tombstone': True,
                 'cas_clients': 8, 'cas_winners': 1, 'cas_conflicts': 7,
-                'multipart_pack_and_root_cas': True,
-                'root_failure_hold_survives_restart': True}
+                'multipart_pack_and_root_cas': True, 'header_cas_and_pair_export': True,
+                'late_old_completion_ignored': True,
+                'version_failure_recovered_and_deletes_resumed': True}
     finally:
         packs.chmod(0o700)
-        namespace.chmod(0o700)
+        root_versions.chmod(0o700)
         p.stopped.set()
         observer.join(timeout=10)
 
@@ -347,6 +422,8 @@ def drive_checks(p):
     p.put(PREFIX + 'header', b'test-header')
     wait(p.settled, 'initial Drive checkpoint', timeout=120)
     assert p.verify()
+    old = p.checkpoint()
+    assert p.raw('probe/' + ROOT) is None and p.raw('probe/' + PREFIX + 'header') is None
     p.stop()
     p.start('32Ki')
     files1, root1 = graph(1, 512 * 1024)
@@ -358,28 +435,40 @@ def drive_checks(p):
     assert p.direct(ROOT) == root0 and p.verify()
     p.start()
     wait(p.settled, 'Drive data restart recovery', timeout=180)
-    wait(lambda: p.status()['pendingDeletes'] == 0, 'Drive DELETE after committed root', timeout=120)
-    assert all(p.direct(k) is None for k in files0), 'normal deferred DELETE did not reach Drive'
+    wait(lambda: p.status()['pendingDeletes'] == 0, 'Drive DELETE after completion', timeout=120)
+    assert all(p.direct(k) is None for k in files0)
     assert p.direct(ROOT) == root1 and p.verify()
+    p.put(PREFIX + 'header', b'test-header-updated', b'test-header')
+    wait(p.settled, 'header-only checkpoint', timeout=120)
+    assert p.direct(PREFIX + 'header') == b'test-header-updated' and p.direct(ROOT) == root1
     p.stop()
     p.start('1Ki')
     root2 = json.dumps({'version': 2, 'refs': {}, 'padding': 'x' * 12288}).encode()
     p.put(ROOT, root2, root1)
     for key in files1:
         assert p.request('DELETE', key)[0] == 204
-    wait(lambda: p.transferring(ROOT), 'streaming Drive root', timeout=120)
-    time.sleep(.3)
+    wait(lambda: any('/versions/root/' in x.get('name', '') and x.get('bytes', 0) > 0
+                     for x in p.rc('core/stats').get('transferring', [])), 'streaming root version', timeout=120)
     p.stop(kill=True)
     assert p.verify()
     p.start()
-    wait(p.settled, 'Drive root restart recovery', timeout=180)
-    assert p.direct(ROOT) == root2 and p.verify()
-    status = p.status()
-    assert status['volumes'][0]['holdDeletes'] and all(p.direct(k) is not None for k in files1)
+    wait(p.settled, 'Drive version restart recovery', timeout=180)
+    wait(lambda: p.status()['pendingDeletes'] == 0, 'reclamation after restart', timeout=120)
+    assert p.direct(ROOT) == root2 and all(p.direct(k) is None for k in files1) and p.verify()
+    current = p.checkpoint()
+    p.stop()
+    # Replay an old completed upload after the newer completion and GC. Its
+    # target is a lower immutable sequence, so greatest-sequence selection wins.
+    result = subprocess.run([p.args.control_rclone, '--config', p.config, 'rcat',
+                             p.remote + '/' + old['_key']], input=old['_bytes'], capture_output=True, timeout=90)
+    assert result.returncode == 0
+    assert p.checkpoint()['sequence'] == current['sequence'] and p.direct(ROOT) == root2 and p.verify()
+    p.export_heads(root2, b'test-header-updated')
     return {'real_drive': True, 'direct_independent_readback': True,
-            'data_upload_interruption_recovered': True, 'root_publication_interruption_recovered': True,
-            'normal_deletes_reached_drive_after_root': True,
-            'uncertain_root_retains_old_graph': True}
+            'data_upload_interruption_recovered': True, 'version_upload_interruption_recovered': True,
+            'normal_deletes_reached_drive_after_completion': True,
+            'header_only_update_published': True, 'late_old_completion_cannot_rollback': True,
+            'exported_selected_pair': True, 'canonical_mutable_heads_not_written': True}
 
 
 def main():
@@ -406,6 +495,8 @@ def main():
         probe.stop()
         if success:
             probe.cleanup_drive()
+        if probe.remote:
+            Path(probe.config).unlink(missing_ok=True)
         (probe.work / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
 

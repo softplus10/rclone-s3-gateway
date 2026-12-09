@@ -1,164 +1,201 @@
-# Root-ordered persistent writeback
+# Immutable ordered writeback (backup layout v2)
 
-This opt-in mode replicates one authoritative gateway to a delayed backend.
-Clients still share the gateway's local conditional S3 writes. The backend root
-may lag, but must never expose a checkpoint whose dependencies have not arrived,
-or lose objects still needed by an advertised root.
+Ordered mode keeps S3's logical `namespace/root` and `header` mutable through one
+crash-durable conditional endpoint. On the delayed backend it stores **immutable
+head versions and immutable completion receipts**. A reader selects the greatest
+completed sequence, independent of upload arrival time or file modification time.
+The encrypted filesystem's COW trees, logical keys and CAS protocol are unchanged.
 
-## Run
+Live [Drive CAS measurements](validation/drive-remote-cas-2026-12-09.md) showed that
+the existing multipart upload route accepted stale `If-Match` writes. The v2
+publisher does not depend on that header or rewrite a canonical backend head.
 
-Stop clients and drain the old VFS writeback queue before switching modes. This
-implementation does not migrate a VFS cache. Use a new, private queue directory
-on durable local storage; keep it together with its `blobs/` directory across
-restarts. Never discard a queue containing acknowledged, unreplicated writes.
+## Run and transition
 
-With `RCLONE_AUTH_KEY` already configured as in the README:
+Stop clients and drain the previous VFS writeback queue before switching. Start
+with a new private queue directory on durable storage. Old experimental ordered
+journal schema 1 is rejected; preserve/export it with its original binary before
+restoring into a fresh backend. There is no automatic queue migration.
+
+With `RCLONE_AUTH_KEY` configured as in the README:
 
 ```sh
-install -d -m 0700 "$HOME/.local/state/rclone-s3-gateway/ordered"
+install -d -m 0700 "$HOME/.local/state/rclone-s3-gateway/ordered-v2"
 ./bin/rclone-s3-gateway serve s3 mydrive:path/to/buckets \
   --config "$HOME/.config/rclone/rclone.conf" \
   --addr 127.0.0.1:9000 --force-path-style --etag-hash MD5 \
   --vfs-cache-mode off \
-  --ordered-writeback-dir "$HOME/.local/state/rclone-s3-gateway/ordered" \
+  --ordered-writeback-dir "$HOME/.local/state/rclone-s3-gateway/ordered-v2" \
   --ordered-root bucket-1/simultafs/namespace/root \
   --ordered-root bucket-2/simultafs/namespace/root \
   --ordered-writeback-interval 60s
 ```
 
-Each root identifies a separate volume. Prefixes must be disjoint and end in
-`namespace/root`. The queue identity binds the backend name/path and root set;
-changing a remote's configuration to another Drive folder behind the same name
-is unsupported. Only one process may open a queue. All writers and GC must go
-through this gateway; direct backend changes and independent gateways invalidate
-the protocol. Keep the physical backend directory exclusively for this gateway.
+Roots must include the bucket/prefix and end in `namespace/root`; volume prefixes
+must be disjoint. All clients and GC use the same gateway/journal. Only one process
+can open a journal. Independent gateways, direct backend changes, folder moves,
+shortcuts and changing a remote's configuration behind its unchanged name/path are
+unsupported. My Drive binary uploads and the local backend are validated; Shared
+Drive and import/conversion modes are rejected.
 
-Ordered mode supports byte-preserving binary files on **My Drive**, and the local
-backend used by tests. Shared Drive and import/conversion modes are rejected.
-The wrapper requires MD5 verification; other backends are not validated for
-atomic root replacement. Folder shortcuts, duplicate preexisting paths and
-out-of-band folder moves/deletion are outside this mode's supported contract.
+An existing legacy volume can be bootstrapped by reading its canonical heads.
+After the first completion, those old physical `namespace/root`/`header` files are
+**not the current backup heads**. Always select the completed receipt. A fresh
+journal refuses an already populated ordered namespace: losing the old sequence
+counter must not allow old in-flight requests to compete with a new writer.
+Restore to a fresh backend directory instead.
 
-## What is persisted
+## Physical layout and publication
 
-Every accepted PUT has an immutable blob, checksum and monotonic sequence in a
-bbolt journal. The blob and its directory are synced before the transaction is
-committed. Publication happens through the same per-key lock used for S3 CAS,
-including multipart completion. Failed CAS candidates are discarded and never
-become remote checkpoints. The gateway responds after **local persistence**;
-it does not wait for Drive before acknowledging a dependency PUT.
+For each volume:
 
-The queue stores the already encrypted filesystem objects without decrypting
-them. Paths, lengths, checksums and provider IDs in the journal are not further
-encrypted. Protect the directory and its disk accordingly.
+```
+<volume>/.rclone-ordered/<stream>/versions/root/<sequence>-<blob-id>
+<volume>/.rclone-ordered/<stream>/versions/header/<sequence>-<blob-id>
+<volume>/.rclone-ordered/<stream>/commits/<20-digit-sequence>.json
+```
 
-All objects other than the configured root are immutable: identical retries
-are deduplicated, but changing an existing physical key is rejected. Reusing a
-deleted UUID is rejected. `header` is create-only and cannot be deleted; changing
-keyslots/header requires a separate offline procedure. Root deletion is also
-rejected. Root payloads are limited to 64 KiB.
+The stream UUID and increasing sequence counter survive restart in bbolt. A
+completion receipt contains the sequence and the exact root/header physical
+references, lengths and checksums. The reserved namespace is hidden from S3
+GET/LIST and cannot be overwritten by a client, so filesystem GC cannot collect
+it as unreferenced application data.
 
-Uploaded data blobs are evicted after success. Subsequent reads use the backend;
-this mode is a durable write queue, not a persistent full read cache. The current
-root and header remain pinned locally. Tombstones and provider directory IDs
-remain in the journal, so journal metadata grows with historical physical keys.
-There is no journal compaction/migration command in this change.
+1. Sync each accepted payload and its journal transaction before acknowledging
+   S3. Conditional publication, including multipart completion, uses the same
+   per-key CAS lock. Failed CAS candidates never become checkpoints.
+2. Freeze the current root/header pair and its acceptance barrier in one local
+   transaction. Later foreground writes continue independently. Header-only edits
+   also schedule a checkpoint. A new format waits for both heads to exist.
+3. Upload all dependency PUTs through that barrier, with four concurrent uploads
+   in batches of 128. Verify backend length and MD5. Upload the captured root/header
+   as immutable versions. An unchanged, already uploaded head is reused.
+4. Upload the immutable completion receipt **last**. Only then persist the
+   committed sequence locally. Replaying after an unknown result writes identical
+   bytes to the same physical key/provider ID; no later checkpoint is overwritten.
+5. Send physical DELETEs only when the committed sequence reaches the root/header
+   cut captured at DELETE acceptance. Local tombstones hide the object immediately
+   and survive restart. Dependencies of a pending checkpoint are uploaded even if
+   they were subsequently deleted locally.
 
-## Publication state machine
+An old root/header version or old receipt completing late has a lower sequence
+and a different target from the newest receipt. Greatest-sequence selection keeps
+using the newer pair. Unknown upload results no longer establish a permanent
+DELETE hold: the persisted frozen checkpoint is retried, then reclamation resumes.
+Dependency or completion failures still stop their checkpoint and its DELETEs.
 
-For each volume, a publisher freezes the latest locally accepted root and its
-sequence barrier. New foreground writes can continue while this fixed checkpoint
-is uploaded; they do not keep postponing the deadline.
+The source filesystem remains responsible for publishing reference removal before
+GC DELETE. The gateway cannot inspect encrypted trees or repair a client deleting
+reachable objects. A pair is a single gateway acceptance cut; it does not invent
+an atomic transaction across two arbitrary client S3 requests.
 
-1. Upload every accepted non-root PUT through the frozen barrier. Objects deleted
-   locally in the meantime still upload if a pending checkpoint might need them.
-   Up to four dependency uploads run concurrently; batches contain at most 128
-   records. Verify remote size and MD5 before removing a successful PUT job.
-2. Upload the exact frozen root bytes, then persist the remote committed sequence.
-   A new format's header must also have uploaded before its initial root.
-3. Send eligible DELETEs. A DELETE records the latest **local** root sequence at
-   acceptance, but only becomes eligible when the **remote committed** root has
-   reached that sequence or a later one. Tombstones hide objects from local
-   GET/LIST immediately, and survive restart.
+## Selection, recovery and sequence safety
 
-The client must publish a root that removes references before issuing GC DELETE.
-The gateway cannot inspect encrypted roots or repair a client deleting reachable
-objects. This protocol orders those already-correct client operations; it does
-not decide reachability or retain arbitrary old roots. A long-running external
-backend reader is not a pinned snapshot and can race a later checkpoint/GC.
-Stop publication or take a backend-consistent copy when extracting a backup.
+Selection lists the stream's completion receipts and chooses the greatest numeric
+sequence, then validates its identity and head references. Missing/corrupt heads
+fail checksum verification. A malformed greatest receipt fails closed: **never
+fall back to an older receipt**, because its data may already have been reclaimed.
+Multiple streams or duplicate greatest receipt names are rejected.
 
-Failed dependencies prevent their root and subsequent DELETEs from passing.
-Completed uploads can be replayed after a crash. Drive file and folder IDs are
-reserved and journaled before creates; retries reuse the same identity, including
-a stable ID across root versions. This uses Drive's documented
-[pre-generated file IDs](https://developers.google.com/workspace/drive/api/guides/create-file#use_a_pre-generated_id_to_upload_files)
-to avoid duplicate names after a lost create response.
+Receipts are publication records, not retained user snapshots. Root/header
+versions and receipts currently remain on the backend; no metadata compactor is
+included. Old receipts need not retain their referenced filesystem data. The
+latest receipt must remain available. This adds backend metadata storage and
+makes inspection proportional to receipt count; it does not add LIST scans to
+each foreground operation or publication.
 
-## Ambiguous root failures: deletion stops conservatively
+Recovery assumes complete backend listing and normal read-after-publication
+visibility. A live external reader has no filesystem reader lease and can race a
+new checkpoint/GC. **Stop clients and publication, and drain pending work before
+copying a backup.** The selector cannot compensate for stale/incomplete provider
+listings or provider data loss. Do not restore from an arbitrary old receipt.
 
-A timeout or process kill during root publication does not prove the request
-failed at Drive. A late old root update could otherwise arrive after a newer
-root and after GC deleted its old dependencies. The Drive API integration here
-does not provide a verified conditional remote fencing mechanism to exclude that
-late request.
+Inspect the current completed pair without modifying the source:
 
-Before a root call the journal persists an in-flight marker. An ambiguous error,
-a hidden backend retry attempt, or startup with that marker sets a **durable
-DELETE hold** for the volume. Root and data uploads continue, but physical
-DELETEs remain suspended across subsequent success and restart. Old objects
-therefore remain available even if an earlier root completes late. Definitive
-4xx rejections, except 408/499, retry without introducing a hold. There is no
-unsafe timeout or flag that automatically clears a hold. This favors backup
-consistency over space reclamation after an uncertain root outcome.
+```sh
+./bin/rclone-s3-gateway ordered inspect mydrive:path/to/buckets \
+  --config "$HOME/.config/rclone/rclone.conf" \
+  --root bucket-1/simultafs/namespace/root
+```
 
-`ordered/status` (with authenticated rclone RC enabled) reports each volume's
-`latest`, `committed`, `active`, `barrier`, `phase`, `holdDeletes`, and aggregate
-pending PUT/DELETE counts. `committed >= latest` means the locally accepted root
-has been published; pending uncommitted data without a later root can still
-exist. Inspect DELETE holds separately. Normal shutdown preserves pending work;
-it does not promise a remote drain.
+Export its verified encrypted heads to a **new local directory**:
 
-To recover reclamation safely after a hold, stop clients, let uploads catch up,
-and capture the authoritative local root through S3. Stop the gateway. Create a
-**fresh physical backend folder**, copy all non-root objects/header, and publish
-the captured root last. Verify its complete graph before using it. Restart with
-a fresh queue against that new folder (keeping the S3 bucket/prefix layout).
-Outstanding old Drive requests target the old folder/file IDs and cannot alter
-the new copy. Preserve the old queue/folder until recovery is verified; never
-clear the hold or replace its journal in place on the old backend. The fresh
-queue does not import the old DELETE jobs; copied unreachable objects require
-a separate offline reachability sweep before reclaiming their space.
+```sh
+./bin/rclone-s3-gateway ordered export-heads mydrive:path/to/buckets \
+  --config "$HOME/.config/rclone/rclone.conf" \
+  --root bucket-1/simultafs/namespace/root --output /new/private/heads
+```
+
+This exports the pair only. A full restore also needs the immutable data. For
+example, with clients/publication stopped and a standard rclone binary available:
+
+```sh
+restore_dir=$(mktemp -d)
+rclone copy mydrive:path/to/buckets/bucket-1/simultafs \
+  "$restore_dir/data/bucket-1/simultafs" \
+  --exclude '/.rclone-ordered/**' --exclude '/namespace/root' --exclude '/header'
+./bin/rclone-s3-gateway ordered export-heads mydrive:path/to/buckets \
+  --root bucket-1/simultafs/namespace/root --output "$restore_dir/heads"
+install -d -m 0700 "$restore_dir/data/bucket-1/simultafs/namespace"
+install -m 0600 "$restore_dir/heads/bucket-1/simultafs/header" \
+  "$restore_dir/data/bucket-1/simultafs/header"
+install -m 0600 "$restore_dir/heads/bucket-1/simultafs/namespace/root" \
+  "$restore_dir/data/bucket-1/simultafs/namespace/root"
+```
+
+Verify the restored volume before use. Serve the fresh `data` directory (or copy
+it to a new physical Drive folder) with a fresh journal, retaining the original
+bucket/prefix layout. Old requests still target the old backend folder/file IDs.
+A new writer never adopts an old ordered stream without its original journal.
+
+## Header administration and cache behavior
+
+Conditional `add-key`, `change-key`, `remove-key`, and overwriting a valid header
+backup now follow the same versioned publication rule. Root/header deletion is
+forbidden. Root payloads are limited to 64 KiB and headers to 4 MiB. Other physical
+keys are immutable; identical retries are deduplicated and deleted UUIDs cannot be
+reused. Keyslot changes update the current header but do not erase older header
+copies or revoke an already recovered master key; archived headers remain.
+
+The queue stores encrypted filesystem bytes without decrypting them. Journal
+paths, lengths, checksums and provider IDs are not additionally encrypted. Protect
+the private directory and disk. Current heads remain pinned locally; uploaded
+immutable data payloads are evicted and later read through the backend. This is
+still a durable write queue, rather than a full persistent read cache. Journal
+head/tombstone/provider metadata grows with historical keys.
+
+With authenticated RC enabled, `ordered/status` reports per-volume `latest`,
+`committed`, `active`, `barrier`, and `phase`, plus pending PUT/DELETE counts.
+`committed >= latest` means the accepted head cut was published. Unpublished data
+without a subsequent head change can remain pending. Shutdown preserves work;
+it does not promise a remote drain. Keep the journal and its blobs together.
 
 ## Verification
 
 ```sh
 ./scripts/build-rclone-gateway.sh --test
 python3 scripts/check-ordered-writeback.py \
-  --rclone ./bin/rclone-s3-gateway \
-  --work-dir "$(mktemp -d)/ordered-probe"
+  --rclone ./bin/rclone-s3-gateway --work-dir "$(mktemp -d)/ordered-probe"
 ```
 
-Run the local checker as a regular user: it injects filesystem permission errors.
-It exercises real signed S3 requests, multipart and ordinary CAS contention,
-tombstones, failed PUT/root publication and SIGKILL/restart. An independent reader
-traverses the backend graph. Go fault tests check after every backend mutation,
-including simulated lost acknowledgements and late old root completion; race
-checks cover the queue. These tests model opaque dependency graphs, not an actual
-SimultaFS volume mount. They verify process-crash recovery, not hardware power
-loss, atomicity guarantees of every possible backend, or arbitrary Drive outages.
+The signed-S3 checker independently parses backend receipts and checks transitive
+object graphs. It covers root/header CAS, frozen pairs, failures, process death,
+deferred deletion, late old receipt replay and head export. The Go fault backend
+audits after each physical mutation; race and legacy VFS checks also run. These
+are process-crash tests, not hardware power-loss tests.
 
-An optional credentialed check creates only a new UUID-named Drive folder:
+An optional credentialed run creates/purges only its UUID test folder:
 
 ```sh
 python3 scripts/check-ordered-writeback.py \
-  --rclone ./bin/rclone-s3-gateway \
-  --work-dir "$(mktemp -d)/drive-probe" \
-  --drive-remote mydrive:path/to/buckets \
-  --control-rclone rclone --config "$HOME/.config/rclone/rclone.conf"
+  --rclone ./bin/rclone-s3-gateway --work-dir "$(mktemp -d)/drive-probe" \
+  --drive-remote mydrive:path/to/parent --control-rclone rclone \
+  --config "$HOME/.config/rclone/rclone.conf"
 ```
 
-It reads Drive independently of the queue, interrupts bandwidth-limited data/root
-streams and verifies replay and the persistent DELETE hold. On success it purges
-only its own UUID folder; on failure it retains that folder and private logs for
-diagnosis. Reports contain aggregate results, not credentials.
+It copies the config privately, reads Drive independently, interrupts data/head
+version streams, tests header-only changes and replays an old receipt after newer
+publication and GC. On failure its own folder is retained for diagnosis.
+
+The optional real-client FUSE/GC/restore test and recorded results are described
+in [immutable checkpoint validation](validation/immutable-checkpoints-2026-12-09.md).

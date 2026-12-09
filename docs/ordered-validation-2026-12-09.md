@@ -1,4 +1,7 @@
-# Ordered writeback validation — 2026-12-09
+# Original mutable-head writeback validation — 2026-12-09
+
+Historical layout v1 results. The current implementation uses immutable paired
+checkpoints; see [ordered writeback](ordered-writeback.md).
 
 The tests used a pinned rclone v1.76.0 tree, the three repository patches and the
 owned queue/publication packages, on Linux amd64 with Go 1.27.3. No production

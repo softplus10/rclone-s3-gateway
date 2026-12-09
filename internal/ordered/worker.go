@@ -1,11 +1,11 @@
 package ordered
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -60,38 +60,43 @@ func (f *Fs) advance(root string) error {
 	if e != nil {
 		return e
 	}
-	if v.Phase == "root" && !v.HoldDeletes {
-		if e = f.hold(root); e != nil {
-			return e
-		}
-		v.HoldDeletes = true
-	}
 	if v.Active == 0 && v.Latest > v.Committed {
-		// A newly formatted volume publishes its header last. Its initial empty
-		// namespace must not become an advertised checkpoint without that header.
-		h, e := f.NewObject(f.ctx, header(root))
-		if errors.Is(e, fs.ErrorObjectNotFound) {
-			return nil
-		}
-		if e != nil {
-			return e
-		}
-		hSeq := uint64(0)
-		if o, ok := h.(*object); ok {
-			hSeq = o.r.Seq
+		for _, key := range []string{root, header(root)} {
+			if e = f.cacheHead(root, key); errors.Is(e, fs.ErrorObjectNotFound) {
+				return nil
+			} else if e != nil {
+				return e
+			}
 		}
 		e = f.db.Update(func(tx *bolt.Tx) error {
-			b := tx.Bucket(volumes)
-			v, _, e = get[volume](b, []byte(root))
+			v, _, e = get[volume](tx.Bucket(volumes), []byte(root))
 			if e != nil {
 				return e
 			}
-			if v.Active == 0 && v.Latest > v.Committed {
-				v.Active = v.Latest
-				v.Barrier = max(v.Latest, hSeq)
-				v.Phase = "data"
+			if v.Active != 0 || v.Latest <= v.Committed {
+				return nil
 			}
-			return set(b, []byte(root), v)
+			r, ok, e := get[record](tx.Bucket(heads), []byte(root))
+			if e != nil {
+				return e
+			}
+			if !ok || r.Blob == "" {
+				return errors.New("root is not durably cached")
+			}
+			h, ok, e := get[record](tx.Bucket(heads), []byte(header(root)))
+			if e != nil {
+				return e
+			}
+			if !ok || h.Blob == "" {
+				return errors.New("header is not durably cached")
+			}
+			v.Active = v.Latest
+			v.Barrier = v.Latest
+			v.FrozenRoot = r
+			v.FrozenHeader = h
+			v.FrozenAt = time.Now()
+			v.Phase = "data"
+			return set(tx.Bucket(volumes), []byte(root), v)
 		})
 		if e != nil {
 			return e
@@ -110,83 +115,94 @@ func (f *Fs) advance(root string) error {
 				return e
 			}
 		}
-		var checkpoint record
-		e = f.db.Update(func(tx *bolt.Tx) error {
-			var ok bool
-			checkpoint, ok, e = get[record](tx.Bucket(jobs), seqKey(v.Active))
+		phase := func(name string) error {
+			return f.db.Update(func(tx *bolt.Tx) error {
+				s, _, e := get[volume](tx.Bucket(volumes), []byte(root))
+				if e != nil {
+					return e
+				}
+				s.Phase = name
+				return set(tx.Bucket(volumes), []byte(root), s)
+			})
+		}
+		if e = phase("versions"); e != nil {
+			return e
+		}
+		for _, original := range []record{v.FrozenRoot, v.FrozenHeader} {
+			physical := original
+			physical.Key = versionKey(v, original)
+			physical.Root = false
+			sent := v.HeaderSent
+			if original.Key == root {
+				sent = v.RootSent
+			}
+			if sent == physical.Key {
+				continue
+			}
+			if e = f.upload(physical); e != nil {
+				return e
+			}
+			e = f.db.Update(func(tx *bolt.Tx) error {
+				s, _, e := get[volume](tx.Bucket(volumes), []byte(root))
+				if e != nil {
+					return e
+				}
+				if original.Key == root {
+					s.RootSent = physical.Key
+					v.RootSent = physical.Key
+				} else {
+					s.HeaderSent = physical.Key
+					v.HeaderSent = physical.Key
+				}
+				return set(tx.Bucket(volumes), []byte(root), s)
+			})
 			if e != nil {
 				return e
 			}
-			if !ok || !checkpoint.Root {
-				return errors.New("checkpoint root payload missing")
-			}
-			fresh, _, err := get[volume](tx.Bucket(volumes), []byte(root))
-			if err != nil {
-				return err
-			}
-			fresh.Phase = "root"
-			return set(tx.Bucket(volumes), []byte(root), fresh)
-		})
+		}
+		if e = phase("commit"); e != nil {
+			return e
+		}
+		payload, e := json.Marshal(checkpoint(v))
 		if e != nil {
 			return e
 		}
-		// Persist the in-flight marker BEFORE the network call. On an error or
-		// process crash its outcome can be unknown, even with a cancelled HTTP
-		// request. Retaining all old objects keeps a late old root recoverable.
-		if e = f.upload(checkpoint); e != nil {
-			if orderedpublication.IsRejected(e) {
-				if persist := f.db.Update(func(tx *bolt.Tx) error {
-					s, _, err := get[volume](tx.Bucket(volumes), []byte(root))
-					if err != nil {
-						return err
-					}
-					s.Phase = "data"
-					return set(tx.Bucket(volumes), []byte(root), s)
-				}); persist != nil {
-					return persist
-				}
-				return e
-			}
-			persist := f.db.Update(func(tx *bolt.Tx) error {
-				s, _, err := get[volume](tx.Bucket(volumes), []byte(root))
-				if err != nil {
-					return err
-				}
-				s.HoldDeletes = true
-				return set(tx.Bucket(volumes), []byte(root), s)
-			})
-			if persist != nil {
-				return fmt.Errorf("root outcome uncertain: %v; persisting delete hold: %w", e, persist)
-			}
-			fs.Errorf(f, "ordered DELETE hold for %s: root outcome uncertain; uploads can continue, offline reconciliation required before reclaim", root)
+		receipt, e := f.spool(f.ctx, bytes.NewReader(payload), int64(len(payload)), v.FrozenAt)
+		if e != nil {
 			return e
 		}
-		var obsolete []record
+		receipt.Key = completionKey(v)
+		receipt.Volume = root
+		e = f.upload(receipt)
+		_ = os.Remove(filepath.Join(f.dir, "blobs", receipt.Blob))
+		if e != nil {
+			return e
+		}
+		obsolete := []record{v.FrozenRoot, v.FrozenHeader}
 		e = f.db.Update(func(tx *bolt.Tx) error {
-			s, _, err := get[volume](tx.Bucket(volumes), []byte(root))
-			if err != nil {
-				return err
+			s, _, e := get[volume](tx.Bucket(volumes), []byte(root))
+			if e != nil {
+				return e
 			}
 			s.Committed = v.Active
 			s.Active = 0
 			s.Barrier = 0
-			s.Phase = "" // preserve concurrently appended Latest and delete hold
-			if err = set(tx.Bucket(volumes), []byte(root), s); err != nil {
-				return err
+			s.Phase = ""
+			s.FrozenRoot = record{}
+			s.FrozenHeader = record{}
+			if e = set(tx.Bucket(volumes), []byte(root), s); e != nil {
+				return e
 			}
-			c := tx.Bucket(jobs).Cursor()
-			for k, p := c.First(); k != nil; k, p = c.Next() {
+			cursor := tx.Bucket(jobs).Cursor()
+			for k, p := cursor.First(); k != nil && binarySeq(k) <= s.Committed; k, p = cursor.Next() {
 				var r record
-				if err = json.Unmarshal(p, &r); err != nil {
-					return err
+				if e = json.Unmarshal(p, &r); e != nil {
+					return e
 				}
-				if r.Seq > s.Committed {
-					break
-				}
-				if r.Volume == root && r.Root {
+				if r.Volume == root && mutable(root, r.Key) {
 					obsolete = append(obsolete, r)
-					if err = c.Delete(); err != nil {
-						return err
+					if e = cursor.Delete(); e != nil {
+						return e
 					}
 				}
 			}
@@ -213,7 +229,7 @@ func (f *Fs) dataBatch(root string, barrier uint64) (out []record, err error) {
 			if e := json.Unmarshal(p, &r); e != nil {
 				return e
 			}
-			if r.Volume == root && !r.Root && !r.Deleted {
+			if r.Volume == root && !mutable(root, r.Key) && !r.Deleted {
 				out = append(out, r)
 			}
 		}
@@ -275,17 +291,6 @@ func (f *Fs) evict(r record) {
 		fs.Errorf(f, "evicting uploaded queue blob: %v", e)
 	}
 }
-func (f *Fs) hold(root string) error {
-	return f.db.Update(func(tx *bolt.Tx) error {
-		v, _, e := get[volume](tx.Bucket(volumes), []byte(root))
-		if e != nil {
-			return e
-		}
-		v.HoldDeletes = true
-		return set(tx.Bucket(volumes), []byte(root), v)
-	})
-}
-
 func (f *Fs) upload(r record) (result error) {
 	in, e := os.Open(filepath.Join(f.dir, "blobs", r.Blob))
 	if e != nil {
@@ -306,13 +311,10 @@ func (f *Fs) upload(r record) (result error) {
 	ctx := orderedpublication.Directories(f.ctx, f.directoryID)
 	r, e = f.providerID(r)
 	if e != nil {
-		return orderedpublication.Rejected(e)
+		return e
 	}
 	if r.RemoteID != "" {
 		ctx = orderedpublication.CreateID(ctx, r.RemoteID)
-	}
-	if r.Root {
-		ctx = orderedpublication.Root(ctx, func() error { return f.hold(r.Volume) })
 	}
 	transfer := accounting.Stats(ctx).NewTransfer(&object{f, r, nil}, f.remote)
 	defer func() { transfer.Done(ctx, result) }()
@@ -378,9 +380,6 @@ func (f *Fs) deleteReady(root string) error {
 	v, e := f.state(root)
 	if e != nil {
 		return e
-	}
-	if v.HoldDeletes {
-		return nil
 	}
 	var rs []record
 	e = f.db.View(func(tx *bolt.Tx) error {
